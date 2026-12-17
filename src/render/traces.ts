@@ -1,9 +1,34 @@
 import * as T from 'three'
 import { Fragments } from './fragments'
 import { clamp, type Course, GRAVITY, STEP, randomSequence, smooth } from '../simulation/course'
-import { RADIUS, type Buggy } from '../simulation/buggy'
+import { RADIUS, RIDE, type Buggy } from '../simulation/buggy'
 import type { Encounter, Signal } from '../simulation/encounter'
 import { distantShadow, SUN, type SunAtlas } from './sun'
+import { surveyMap, surveySampling } from './terrain'
+
+// The geology atlas includes the fixed set, but deliberately excludes both
+// vehicles. Read the renderer's current PCF texture as well. One hardware
+// comparison per grain is enough at the local shadow camera's texel density.
+const sunlight=`
+  ${distantShadow}
+  #if defined(USE_SHADOWMAP) && defined(SHADOWMAP_TYPE_PCF) && NUM_DIR_LIGHT_SHADOWS > 0
+    uniform highp sampler2DShadow directionalShadowMap[NUM_DIR_LIGHT_SHADOWS];
+    uniform mat4 directionalShadowMatrix[NUM_DIR_LIGHT_SHADOWS];
+  #endif
+  float sunAt(vec3 world){
+    float key=occludedLight(world+vec3(0.,.091,0.));
+    #if defined(USE_SHADOWMAP) && defined(SHADOWMAP_TYPE_PCF) && NUM_DIR_LIGHT_SHADOWS > 0
+      vec3 q=(directionalShadowMatrix[0]*vec4(world+vec3(0.,.016,0.),1.)).xyz;
+      if(all(greaterThan(q,vec3(0.)))&&all(lessThan(q,vec3(1.))))
+        key=min(key,texture(directionalShadowMap[0],q-vec3(0.,0.,.000051)));
+    #endif
+    return smoothstep(.12,.91,key);
+  }`
+
+function surfaceUniforms(atlas:SunAtlas,course:Course){
+  return {...T.UniformsUtils.clone(T.UniformsLib.lights),...atlas.uniform,
+    solar:{value:SUN},survey:{value:surveyMap(course)}}
+}
 
 const dir=new T.Vector3(),tmp=new T.Vector3(),end=new T.Vector3()
 const axle=new T.Vector3(),back=new T.Vector3(),patch=new T.Vector3()
@@ -20,64 +45,117 @@ function upload(a:T.BufferAttribute,head:number,written:number){
   a.needsUpdate=true
 }
 
+// Cross sections run from untouched ground over each displaced shoulder to
+// the tyre bed. Keep the original terrain under the bed, so no holes open in
+// the collision mesh. Only the positive part of the profile moves vertices.
+const section=[-1,-.78,-.56,0,.56,.78,1]
+const ROW=section.length, VERTICES=2*ROW, INDICES=(ROW-1)*6
+const stripIndices=new T.BufferAttribute(new Uint16Array(STRIPS*INDICES),1)
+for(let i=0;i<STRIPS;i++)for(let j=0;j<ROW-1;j++){
+  const a=i*VERTICES+j,b=a+ROW
+  stripIndices.set([a,b,a+1,b,b+1,a+1],i*INDICES+j*6)
+}
 class Track {
-  private points=new T.BufferAttribute(new Float32Array(STRIPS*6*3),3).setUsage(T.DynamicDrawUsage)
-  private uv=new T.BufferAttribute(new Float32Array(STRIPS*6*2),2).setUsage(T.DynamicDrawUsage)
-  private depth=new T.BufferAttribute(new Float32Array(STRIPS*6),1).setUsage(T.DynamicDrawUsage)
+  private points=new T.BufferAttribute(new Float32Array(STRIPS*VERTICES*3),3).setUsage(T.DynamicDrawUsage)
+  private uv=new T.BufferAttribute(new Float32Array(STRIPS*VERTICES*2),2).setUsage(T.DynamicDrawUsage)
+  private profile=new T.BufferAttribute(new Float32Array(STRIPS*VERTICES*3),3).setUsage(T.DynamicDrawUsage)
   private geo=new T.BufferGeometry()
   private index=0
   private written=0
   private last=new T.Vector3()
   private side=new T.Vector3()
+  private imprint=new T.Vector3()
   private live=false
   private phase=0
   private pressure=0
   private flight=0
   constructor(scene:T.Scene,private course:Course,gravel:T.Texture,atlas:SunAtlas){
     const geo=this.geo
-    geo.setAttribute('position',this.points);geo.setAttribute('uv',this.uv);geo.setAttribute('bite',this.depth)
+    geo.setIndex(stripIndices)
+    geo.setAttribute('position',this.points);geo.setAttribute('uv',this.uv);geo.setAttribute('profile',this.profile)
     geo.setDrawRange(0,0)
     const m=new T.ShaderMaterial({
-      transparent:true,depthWrite:false,side:T.DoubleSide,polygonOffset:true,polygonOffsetFactor:-1.3,polygonOffsetUnits:-1,
-      uniforms:{...atlas.uniform,map:{value:gravel},solar:{value:SUN}},
+      transparent:true,depthWrite:false,depthTest:true,side:T.DoubleSide,
+      polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1,lights:true,
+      uniforms:{...surfaceUniforms(atlas,course),map:{value:gravel}},
       vertexShader:`
-        ${distantShadow}
-        varying vec2 tread,ground;
-        attribute float bite;
-        varying float load,lit;
+        ${surveySampling}
+        uniform sampler2D map;
+        attribute vec3 profile;
+        varying vec3 ground,contact;
+        varying vec2 tread;
+        varying float lip,soil,breakup;
         void main(){
-          tread=uv;load=bite;ground=position.xz;
-          lit=occludedLight(position+vec3(0.,.14,0.));
-          gl_Position=projectionMatrix*viewMatrix*vec4(position,1.);
+          ground=position;tread=uv;contact=profile;
+          vec2 xs=vec2(ground.x,-ground.z);
+          float stone=textureLod(survey,surveyUV(xs),0.).b;
+          float bed=textureLod(map,xs*.032,3.).r;
+          breakup=clamp((textureLod(map,xs*.017,3.6).r-.598)*4.8,-1.,1.);
+          soil=(1.-smoothstep(.08,.77,stone))*smoothstep(.27,.55,bed);
+          float push=1.+.62*profile.z*uv.x;
+          lip=soil*push*(.004+.026*profile.x+.016*profile.y)*clamp(1.+4.9*(bed-.6)+.43*breakup,.12,1.68);
+          vec3 p=ground;
+          p.y+=lip*(1.-smoothstep(.02,.22,abs(abs(uv.x)-.78)));
+          gl_Position=projectionMatrix*viewMatrix*vec4(p,1.);
         }
       `,
       fragmentShader:`
+        ${sunlight}
         uniform sampler2D map;
         uniform vec3 solar;
-        varying float load,lit;
-        varying vec2 tread,ground;
+        varying vec3 ground,contact;
+        varying vec2 tread;
+        varying float lip,soil,breakup;
         void main(){
-          float grit=texture2D(map,ground*.42).r-.56;
-          float edge=abs(tread.x)+grit*.22;
+          vec2 xs=vec2(ground.x,-ground.z);
+          float coarse=texture2D(map,xs*.044,1.2).r;
+          float grit=texture2D(map,xs*.236).r-.61;
+          float crumbled=soil*smoothstep(.17,.53,coarse)*(.89+.11*breakup);
+          float load=contact.x,skid=contact.y;
+          float edge=abs(tread.x)+.27*(coarse-.61)+.15*grit+.103*breakup;
           float mask=1.-smoothstep(.84,1.,edge);
-          float phase=tread.y+edge*.79+grit*.19;
-          float aa=min(.5,fwidth(phase));
-          float shoe=abs(fract(phase)-.5);
-          float groove=1.-smoothstep(.16-.35*aa,.2+.35*aa,shoe);
-          float resolve=1.-smoothstep(.18,.74,aa);
-          float cut=mix(.4,groove,resolve);
-          float channel=1.-smoothstep(.63,.76,edge);
-          float bank=smoothstep(.66,.77,edge)*(1.-smoothstep(.8,.99,edge));
-          // The two banks face opposite ways. Use the track tangent in world
-          // space so the bright lip swaps sides as the driver turns.
-          vec2 axis=dFdx(ground)*dFdy(tread.y)-dFdy(ground)*dFdx(tread.y);
-          axis*=sign(dFdx(tread.x)*dFdy(tread.y)-dFdy(tread.x)*dFdx(tread.y));
-          float facing=dot(normalize(axis+vec2(1e-7)),solar.xz)*sign(tread.x);
-          float shine=(bank*(.46+.42*facing)+channel*resolve*.43*
-            (1.-smoothstep(.015,.09+aa*.36,abs(fract(phase)-.265))))*lit;
-          float relief=channel*(.26+.46*cut+load*.24)+bank*(.35+.3*load);
-          vec3 soil=mix(vec3(.0035,.004,.005),vec3(.54,.51,.47),shine*(.9+grit));
-          gl_FragColor=vec4(soil,mask*min(.91,relief*(1.+grit*.53)));
+          float bed=1.-smoothstep(.49,.767,edge);
+          float ridge=(edge-.78)/(.115+.035*skid+.026*breakup);
+          float bank=exp(-ridge*ridge);
+          // 38 herringbone shoes on a .54 m wheel, swept 0.36 radians.
+          // Filter the cleats before taking their gradient. Under shear the
+          // impression broadens into a scrape on the loaded shoulder.
+          float phase=tread.y+abs(tread.x)*1.09+tread.x*contact.z*.57;
+          float aa=fwidth(phase);
+          float resolve=(1.-smoothstep(.18,.72,aa))*(1.-.89*skid);
+          float wave=6.283185*(phase+grit*(.059+.14*skid)+.061*breakup);
+          float tooth=.48*clamp(1.36*cos(wave),-1.,1.);
+          float cut=.52+tooth*resolve;
+          float trench=(.005+.018*load+.008*skid)*crumbled;
+          float lug=(.005+.011*load)*crumbled*bed;
+          float base=bank*lip-bed*trench-lug*.52+grit*(.00083+.0036*bank);
+          float relief=base-lug*tooth*resolve;
+          // Transform the height differential into the local tangent plane
+          // in metres. The same normal works uphill, in reverse and in turns.
+          vec3 dx=dFdx(ground),dy=dFdy(ground);
+          vec3 n=normalize(cross(dx,dy));
+          if(n.y<0.)n=-n;
+          vec3 tx=cross(dy,n),ty=cross(n,dx);
+          float det=dot(dx,tx);
+          // Apply the pixel footprint after differentiation. Taking a
+          // derivative of fwidth itself would be undefined on some GPUs.
+          float sx=dFdx(base)-resolve*dFdx(lug*tooth);
+          float sy=dFdy(base)-resolve*dFdy(lug*tooth);
+          vec3 gradient=(tx*sx+ty*sy)*sign(det)/max(1e-9,abs(det));
+          vec3 bermNormal=normalize(n-gradient);
+          float incidence=max(0.,dot(bermNormal,solar));
+          float lit=sunAt(ground+vec3(0.,max(0.,relief),0.));
+          // A raised up-sun bank also casts a short shadow into the trough.
+          vec3 axis=(tx*dFdx(tread.x)+ty*dFdy(tread.x))*sign(det);
+          float crossSun=dot(solar,normalize(axis+vec3(1e-10)));
+          float run=max(0.,.78-sign(crossSun)*tread.x)*(.266+.054*skid);
+          float shade=smoothstep(-.005,.008,(lip-relief)*abs(crossSun)-run*max(.04,dot(n,solar)));
+          float occlusion=(1.-.77*shade*bed)*(1.-bed*(.07+.18*load+.25*cut));
+          float detail=clamp(.98+1.54*grit+1.05*(coarse-.61),.27,1.43);
+          vec3 bounce=vec3(.008,.010,.014)*(1.-.45*bed);
+          vec3 key=vec3(.79,.765,.71)*incidence*lit*occlusion;
+          float alpha=mask*crumbled*clamp(.19+.82*load+.24*bank+.14*skid,.0,.96);
+          gl_FragColor=vec4((bounce+key)*detail,alpha);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }
@@ -91,55 +169,54 @@ class Track {
     this.live=false;this.index=this.written=this.phase=this.pressure=this.flight=0
     this.geo.setDrawRange(0,0)
   }
-  private vertex(i:number,center:T.Vector3,u:T.Vector3,ux:number,v:number){
-    const x=center.x+u.x*ux,z=center.z+u.z*ux
-    this.points.setXYZ(i,x,this.course.h(x,-z)+.008,z)
-    this.uv.setXY(i,ux,v)
-    this.depth.setX(i,this.pressure)
+  private row(i:number,center:T.Vector3,side:T.Vector3,phase:number,profile:T.Vector3){
+    for(const u of section){
+      const x=center.x+side.x*u,z=center.z+side.z*u
+      this.points.setXYZ(i,x,this.course.h(x,-z)+.005,z)
+      this.uv.setXY(i,u,phase)
+      this.profile.setXYZ(i++,profile.x,profile.y,profile.z)
+    }
   }
   tick(car:Buggy,j:number){
     const c=car.corners[j]
     if(!c.touching||!car.active){
-      this.flight=car.active?Math.max(this.flight,car.air):0
+      this.flight=car.active?this.flight+STEP:0
       this.live=false;this.pressure=0;return
     }
-    if(this.flight>.16)this.pressure=clamp(.36+this.flight*.46)
-    this.flight=0
-    const slip=clamp(c.slip*.19)
-    this.pressure=Math.max(this.pressure,slip*.89,clamp((c.load-5)*.044))
-    if(j<2&&this.pressure<.135){this.live=false;return}
     const d=c.center.distanceTo(this.last)
-    if(this.live&&d<.104)return
-    dir.set(Math.cos(c.angle),0,Math.sin(c.angle)).applyQuaternion(car.q)
-      .multiplyScalar(.245+.091*this.pressure)
+    const steer=Math.abs(c.angle),skid=clamp(.173*c.slip+steer*.97)
+    const shear=clamp((car.drift-car.yaw*c.z-car.speed*c.angle)*.24+c.angle,-1,1)
+    const strike=clamp(this.flight*.59+Math.max(0,-car.vel.y)*.14)
+    if(this.flight>0)this.pressure=strike
+    this.flight=0
+    this.pressure=Math.max(this.pressure,clamp((c.load-GRAVITY)*.057),.74*skid)
+    if(this.live&&d<.092)return
+    const bite=clamp((j<2?.21:.36)*clamp(c.load/GRAVITY)+this.pressure*.78)
+    const width=.266+.054*skid+.019*bite
+    dir.set(Math.cos(c.angle),0,Math.sin(c.angle)).applyQuaternion(car.q).multiplyScalar(width)
+    tmp.set(bite,skid,shear)
+    const phase=-c.rotation*CLEATS/TAU
     if(this.live&&d<1.2){
-      const old=this.phase
-      this.phase+=d*CLEATS/(TAU*RADIUS)
-      const k=this.index*6
-      this.vertex(k,this.last,this.side,-1,old)
-      this.vertex(k+1,this.last,this.side,1,old)
-      this.vertex(k+2,c.center,dir,1,this.phase)
-      this.vertex(k+3,c.center,dir,1,this.phase)
-      this.vertex(k+4,c.center,dir,-1,this.phase)
-      this.vertex(k+5,this.last,this.side,-1,old)
-      this.pressure*=Math.exp(-d*.49)
-      this.index=(this.index+1)%STRIPS
-      this.written+=6
+      const k=this.index*VERTICES
+      this.row(k,this.last,this.side,this.phase,this.imprint)
+      this.row(k+ROW,c.center,dir,phase,tmp)
+      this.pressure*=Math.exp(-d*.79)
+      this.index=(this.index+1)%STRIPS;this.written+=VERTICES
     }
+    this.phase=phase;this.imprint.copy(tmp)
     this.side.copy(dir);this.last.copy(c.center);this.live=true
   }
   sync(){
     if(!this.written)return
-    for(const a of [this.points,this.uv,this.depth])upload(a,this.index*6,this.written)
-    this.geo.drawRange.count=Math.min(STRIPS*6,this.geo.drawRange.count+this.written)
+    for(const a of [this.points,this.uv,this.profile])upload(a,this.index*VERTICES,this.written)
+    this.geo.drawRange.count=Math.min(STRIPS*INDICES,this.geo.drawRange.count+this.written/VERTICES*INDICES)
     this.written=0
   }
 }
 
-// Each instance is one fan of launch velocities from a loaded tire. Soft
-// angular edges let adjacent fans overlap, without stretching a strip of
-// geometry between unrelated contacts as the vehicle turns or takes off.
-const SHEETS=1024
+// Each instance samples a narrow range of launch angles. Both its edges
+// and the individual grains below follow the same gravity-only flight.
+const SHEETS=768
 function stream(){
   return new T.InstancedBufferAttribute(new Float32Array(SHEETS*4),4).setUsage(T.DynamicDrawUsage)
 }
@@ -153,8 +230,8 @@ class Curtains {
   private last=new Float32Array(8).fill(-1)
   private head=0
   private written=0
-  constructor(scene:T.Scene,atlas:SunAtlas,gravel:T.Texture,time:{value:number}){
-    const geo=this.geo,plane=new T.PlaneGeometry(1,1,2,6)
+  constructor(scene:T.Scene,atlas:SunAtlas,course:Course,gravel:T.Texture,time:{value:number}){
+    const geo=this.geo,plane=new T.PlaneGeometry(1,1,3,7)
     geo.setIndex(plane.index)
     geo.setAttribute('position',plane.getAttribute('position'))
     geo.setAttribute('uv',plane.getAttribute('uv'))
@@ -162,10 +239,11 @@ class Curtains {
     geo.setAttribute('rolling',this.tangent);geo.setAttribute('outward',this.outward)
     geo.instanceCount=0
     const material=new T.ShaderMaterial({
-      transparent:true,depthWrite:false,side:T.DoubleSide,
-      uniforms:{...atlas.uniform,map:{value:gravel},time,gravity:{value:GRAVITY},solar:{value:SUN},radius:{value:RADIUS}},
+      transparent:true,depthWrite:false,depthTest:true,side:T.DoubleSide,lights:true,
+      uniforms:{...surfaceUniforms(atlas,course),map:{value:gravel},time,gravity:{value:GRAVITY},radius:{value:RADIUS}},
       vertexShader:`
-        ${distantShadow}
+        ${sunlight}
+        ${surveySampling}
         uniform float time,gravity,radius;
         uniform vec3 solar;
         attribute vec4 origin,motion,rolling,outward;
@@ -175,32 +253,30 @@ class Curtains {
           float age=time-origin.w;
           float power=abs(rolling.w);
           gl_Position=vec4(2.,2.,2.,1.);
-          if(age<0.||age>min(4.,.16+.69*power))return;
+          if(age<0.||age>min(4.,.16+.7*power))return;
           vec3 up=cross(rolling.xyz,outward.xyz)*sign(rolling.w);
-          // Negative density marks a sector of an impulsive radial fan.
           bool blast=motion.w<0.;
-          float x=2.*uv.x-1.,u=uv.y,angle=blast?.13+outward.w*u:.087+.49*u;
-          // Lift and reach vary together across a jet, giving the touchdown
-          // a broken, fluted silhouette instead of a spherical shell.
-          float speed=blast?power*(.18+.97*u):power;
+          float x=2.*uv.x-1.,u=uv.y,angle=blast?.095+outward.w*u:.174+.492*u;
+          float speed=blast?power*(.24+.82*u):power;
           float lift=speed*sin(angle);
-          float lateral=blast?speed*x*.225:.21+1.22*u+outward.w+.47*x;
-          vec3 velocity=motion.xyz+up*lift+rolling.xyz*(speed*cos(angle)+(blast?.22:.79)*x)
+          float lateral=blast?speed*x*.21:.09+.56*u+outward.w+.32*x;
+          vec3 velocity=motion.xyz+up*lift+rolling.xyz*(speed*cos(angle)+(blast?.18:.58)*x)
             +outward.xyz*lateral;
-          vec3 p=origin.xyz+rolling.xyz*(radius*sin(angle)+.16*x)
-            +up*(radius*(1.-cos(angle)))+outward.xyz*(.1*u+.114*x);
+          vec3 p=origin.xyz+outward.xyz*(.045*u+.127*x);
+          if(!blast)p+=rolling.xyz*(radius*sin(angle)+.106*x)+up*radius*(1.-cos(angle));
           p+=velocity*age;
           p.y-=.5*gravity*age*age;
           vec4 v=viewMatrix*vec4(p,1.);
           gl_Position=projectionMatrix*v;
           sheet=vec3(x,u,origin.w);
-          float direct=occludedLight(p+vec3(0.,.14,0.));
+          float direct=sunAt(p);
           float rim=pow(max(0.,dot(solar,normalize(p-cameraPosition))),5.);
-          float visible=smoothstep(1.66,3.57,-v.z)*(1.-smoothstep(42.,68.,-v.z));
-          float flight=.12+2.*lift/gravity;
-          visible*=smoothstep(0.,.047,age)*(1.-smoothstep(.31,.98,age/flight));
-          float density=visible*abs(motion.w)/(1.+(blast?3.8+24.*age:6.4)*age);
-          dust=vec4(vec3(.045,.054,.066)+vec3(1.,.986,.967)*direct*(.46+.65*rim),density);
+          float visible=smoothstep(1.85,3.68,-v.z)*(1.-smoothstep(42.,68.,-v.z));
+          float clearance=p.y-bedrock(surveyUV(vec2(p.x,-p.z)));
+          float flight=.09+2.*lift/gravity;
+          visible*=smoothstep(-.012,.076,clearance)*smoothstep(0.,.032,age)*(1.-smoothstep(.52,1.,age/flight));
+          float density=visible*abs(motion.w)/(1.+(blast?3.3+16.*age:4.5)*age);
+          dust=vec4(vec3(.006,.008,.011)+vec3(1.,.986,.967)*direct*(.41+.57*rim),density);
         }`,
       fragmentShader:`
         uniform sampler2D map;
@@ -209,9 +285,12 @@ class Curtains {
         void main(){
           float u=sheet.y;
           float f=1.-sheet.x*sheet.x;
-          float wisps=texture2D(map,vec2(sheet.z*.22+sheet.x*.015,u*.26),1.8).r;
-          float edge=smoothstep(.0,.21,u)*(1.-smoothstep(.52,1.,u));
-          gl_FragColor=vec4(dust.rgb,edge*f*f*dust.a*(.37+1.05*wisps));
+          // Break up the sheet in launch coordinates, so every filament
+          // keeps its own trajectory without drifting or boiling in place.
+          float grains=texture2D(map,vec2(sheet.z*.41+sheet.x*.064,u*.21)).r;
+          float edge=smoothstep(.0,.14,u)*(1.-smoothstep(.68,1.,u));
+          float gaps=smoothstep(.49,.71,grains);
+          gl_FragColor=vec4(dust.rgb,edge*f*f*dust.a*(.11+1.29*gaps));
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`
@@ -224,24 +303,14 @@ class Curtains {
     this.head=this.written=this.geo.instanceCount=0;this.last.fill(-1)
   }
   emit(i:number,t:number,car:Buggy,at:T.Vector3,sign:number,side:number,power:number,slip:number,amount:number){
-    if(t-this.last[i]<STEP*3.95)return
+    if(t-this.last[i]<STEP*2.95)return
     this.last[i]=t
-    dir.copy(car.vel).addScaledVector(axle,-car.drift*.36)
-    dir.y+=clamp(-car.vel.y,-.62,2.8)*.71
-    this.fan(t,at,sign,side,power,slip*1.17,amount)
-  }
-  landing(t:number,at:T.Vector3,velocity:T.Vector3,force:number,rand:()=>number){
-    // A single compression displaces a skirt in all azimuths. Vary the
-    // inherited speed by sector so the clods separate from the skirt.
-    for(let j=0;j<18;j++){
-      const a=TAU*(j+.6*rand())/18,x=Math.sin(a),z=Math.cos(a)
-      back.set(x,0,z);axle.set(z,0,-x)
-      dir.set(velocity.x,0,velocity.z).multiplyScalar(.54+.32*rand())
-      this.fan(t,at,1,1,3.35+(1.58+1.27*rand())*force,.27+.54*rand(),-force*(.43+.3*rand()))
-    }
+    dir.copy(car.vel).multiplyScalar(i%4>=2?.866:.72).addScaledVector(axle,-car.drift*.29)
+    dir.y+=clamp(-car.vel.y,-.48,3.6)*.74
+    this.fan(t,at,sign,side,power,slip*.76,amount)
   }
   // dir, back and axle hold this sector's velocity and orthogonal axes.
-  private fan(t:number,at:T.Vector3,sign:number,side:number,power:number,spread:number,amount:number){
+  fan(t:number,at:T.Vector3,sign:number,side:number,power:number,spread:number,amount:number){
     const n=this.head
     this.source.setXYZW(n,at.x,at.y,at.z,t)
     this.motion.setXYZW(n,dir.x,dir.y,dir.z,amount)
@@ -257,9 +326,9 @@ class Curtains {
   }
 }
 
-// life.w encodes fine sheets (<0), rock reflectance (0..1), shoulder glints
-// (1.5) and incandescent material (2.5 amber, 3.5 cyan) in a single draw.
-const N=49152, HOT=2.5, COLD=3.5
+// life.w is signed reflectance. Fine grains and chips share one draw, but
+// only hot material in the separate spark pass is allowed to emit light.
+const N=49152
 class Regolith {
   origins=new T.BufferAttribute(new Float32Array(N*3),3).setUsage(T.DynamicDrawUsage)
   velocity=new T.BufferAttribute(new Float32Array(N*3),3).setUsage(T.DynamicDrawUsage)
@@ -273,19 +342,20 @@ class Regolith {
   private curtains:Curtains
   private written=0
   private lastSpeed=[0,0]
-  private wheels=Array.from({length:8},()=>({patch:new T.Vector3(),grounded:false,flight:0,last:-1}))
+  private wheels=Array.from({length:8},()=>({patch:new T.Vector3(),grounded:false,flight:0,hub:0,last:-1}))
   constructor(scene:T.Scene,atlas:SunAtlas,private course:Course,private fragments:Fragments,
               pulse:T.Vector4,burst:T.Vector4,gravel:T.Texture){
-    this.curtains=new Curtains(scene,atlas,gravel,this.time)
+    this.curtains=new Curtains(scene,atlas,course,gravel,this.time)
     const geo=this.geo
     geo.setAttribute('position',this.origins);geo.setAttribute('velocity',this.velocity);geo.setAttribute('life',this.life)
     geo.setDrawRange(0,0)
     const m=new T.ShaderMaterial({
-      uniforms:{...atlas.uniform,travel:this.travel,time:this.time,viewport:this.viewport,gravity:{value:GRAVITY},
-        solar:{value:SUN},pulse:{value:pulse},burst:{value:burst}},
-      transparent:true,depthWrite:false,
+      uniforms:{...surfaceUniforms(atlas,course),travel:this.travel,time:this.time,viewport:this.viewport,
+        gravity:{value:GRAVITY},pulse:{value:pulse},burst:{value:burst}},
+      transparent:true,depthTest:true,depthWrite:false,lights:true,
       vertexShader:`
-        ${distantShadow}
+        ${sunlight}
+        ${surveySampling}
         uniform float time,viewport,gravity;
         uniform vec3 travel,solar;
         uniform vec4 pulse,burst;
@@ -302,36 +372,32 @@ class Regolith {
           p.y-=.5*gravity*age*age;
           vec4 v=viewMatrix*vec4(p,1.);
           float depth=-v.z;
-          if(depth<1.55||depth>115.)return;
+          if(depth<1.55||depth>115.||p.y<bedrock(surveyUV(vec2(p.x,-p.z)))-.026)return;
           gl_Position=projectionMatrix*v;
           kind=life.w;
-          bool spark=kind>2.,fine=kind<0.;
+          bool fine=kind<0.;
           float rel=age/life.y;
           float pixels=.5*viewport*projectionMatrix[1][1]/depth;
           float size=life.z*pixels;
           vec3 dv=mat3(viewMatrix)*(velocity-travel-vec3(0.,gravity*age,0.));
           vec2 path=(dv.xy-v.xy*dv.z/v.z)*vec2(1.,-1.);
-          float move=length(path)*pixels*(spark?.021:(fine?.037:.011));
-          float width=max(spark?1.65:1.,size);
-          gl_PointSize=clamp(width+move,1.,spark?55.:(fine?44.:29.));
-          axis=vec3(normalize(path+vec2(.0001)),clamp(gl_PointSize/width,1.,spark?15.:7.));
-          float visibility=smoothstep(1.55,3.42,depth)*(1.-smoothstep(74.,115.,depth));
-          if(spark){
-            vec3 tint=kind>3.?vec3(.12,2.6,6.7):vec3(7.1,1.46,.105);
-            color=vec4(tint,visibility*(1.-smoothstep(.08,1.,rel))*(.55+.45*min(1.,size)));
-          }else{
-            float direct=occludedLight(p+vec3(0.,.12,0.));
-            float forward=pow(max(0.,dot(normalize(p-cameraPosition),solar)),6.);
-            float luma=abs(kind);
-            float rim=.33+.82*forward;
-            vec3 soil=vec3(.031,.038,.05)+direct*vec3(1.,.981,.95)*
-              (fine?(.108+rim*luma):(.022+.65*luma*luma+forward*.38));
-            vec3 a=p-pulse.xyz,b=p-burst.xyz;
-            soil+=vec3(.15,.42,.75)*pulse.w/(1.+dot(a,a))+vec3(.83,.205,.04)*burst.w/(1.+dot(b,b));
-            float density=fine?.065:.84;
-            if(kind>1.)soil+=vec3(.64,.48,.26)*(1.-rel);
-            color=vec4(soil,visibility*min(1.,size)*density*(1.-smoothstep(.71,1.,rel)));
-          }
+          float move=length(path)*pixels*(fine?.004:.0028);
+          // A near-lens grain sweeps out a narrow exposure. Limit its
+          // angular width independently of the distance it travels.
+          float resolution=clamp(viewport/900.,.86,1.64);
+          float width=clamp(size,1.,(fine?3.26:2.12)*resolution);
+          gl_PointSize=min(width+move,(fine?8.6:7.2)*resolution);
+          axis=vec3(normalize(path+vec2(.0001)),gl_PointSize/width);
+          float visibility=smoothstep(1.83,4.42,depth)*(1.-smoothstep(74.,115.,depth));
+          float direct=sunAt(p);
+          float forward=pow(max(0.,dot(normalize(p-cameraPosition),solar)),6.);
+          float albedo=abs(kind);
+          float luma=fine?.18+.45*albedo:.006+.68*albedo*albedo;
+          vec3 soil=vec3(.0045,.006,.0085)+direct*vec3(1.,.984,.962)*(luma+forward*.37);
+          vec3 a=p-pulse.xyz,b=p-burst.xyz;
+          soil+=(vec3(.11,.29,.48)*pulse.w/(1.+4.*dot(a,a))+vec3(.57,.19,.04)*burst.w/(1.+4.*dot(b,b)));
+          float density=(fine?.39:.91)*min(1.,size)*inversesqrt(axis.z);
+          color=vec4(soil,visibility*density*(1.-smoothstep(.79,1.,rel)));
         }`,
       fragmentShader:`
         varying vec4 color;
@@ -340,20 +406,10 @@ class Regolith {
         void main(){
           vec2 q=gl_PointCoord*2.-1.;
           vec2 p=vec2(dot(q,axis.xy),dot(q,vec2(-axis.y,axis.x))*axis.z);
-          float r2=dot(p,p);
-          if(r2>1.)discard;
-          float f=1.-r2;
-          vec3 rgb=color.rgb;
-          if(kind<0.)f=f*f*(.85+.15*p.x);
-          else if(kind>2.){
-            float head=smoothstep(-.83,.61,p.x);
-            f*=.28+.96*head;
-            rgb+=vec3(3.6,3.65,3.7)*head*smoothstep(.44,.87,f);
-          }else{
-            f=1.-smoothstep(.33,.99,r2);
-            rgb*=.78+.32*p.y;
-          }
-          gl_FragColor=vec4(rgb,min(1.,color.a*f));
+          float r=max(abs(p.x)*.83+abs(p.y)*.52,abs(p.y-.17*p.x));
+          if(r>1.)discard;
+          float coverage=1.-smoothstep(kind<0.?.12:.56,1.,r);
+          gl_FragColor=vec4(color.rgb*(.93+.15*p.y),color.a*coverage);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`
@@ -389,81 +445,102 @@ class Regolith {
       const i=actor*4+j,c=car.corners[j],w=this.wheels[i]
       if(!car.active){w.grounded=false;w.flight=0;continue}
       if(!c.touching){
-        if(w.grounded&&speed>7&&this.time.value-w.last>.16){
-          this.shower(w.patch,.083,0,car.vel)
-          w.last=this.time.value
-        }
-        w.grounded=false;w.flight+=STEP
+        w.grounded=false;w.flight+=STEP;w.hub=c.y
         continue
       }
-      w.patch.copy(c.center);w.patch.y=this.course.h(w.patch.x,-w.patch.z)+.035
-      if(w.flight>.13)this.compress(car,actor,j,clamp(w.flight*.38+car.landing*.28,.23,1.6))
+      w.patch.copy(c.center);w.patch.y=this.course.h(w.patch.x,-w.patch.z)+.022
+      // Land is a chassis cue, fired at the first contact only. Latch each
+      // corner independently, even when several physics ticks share a frame.
+      if(!w.grounded&&w.flight>0){
+        const compression=clamp((c.y-w.hub)/STEP,0,3.8)
+        const force=clamp(w.flight*.237+Math.max(0,-car.vel.y)*.17+compression*.153+c.load*.009,.09,1.63)
+        this.compress(car,actor,j,force)
+      }
       w.grounded=true;w.flight=0
       if(c.load<.02||speed<.45&&c.slip<.65)continue
       const rear=j>=2,side=Math.sign(c.x),slip=clamp(c.slip*.19)
+      const boost=rear&&car.boosting?1:0
       const ca=Math.cos(c.angle),sa=Math.sin(c.angle)
       axle.set(ca,0,sa).applyQuaternion(car.q)
       back.set(-sa,0,ca).applyQuaternion(car.q)
       const rolling=(car.speed-car.yaw*c.x)*ca+(car.drift-car.yaw*c.z)*sa
       const sign=rolling<0?-1:1
       const lug=.5+.5*Math.cos(c.rotation*CLEATS)
-      const load=.72+.28*clamp(c.load/GRAVITY)+.42*clamp((c.load-3)*.09)
+      const load=.38+.62*clamp(c.load/GRAVITY)+.48*clamp((c.load-3)*.09)
       const intensity=clamp(speed/9+.62*slip)
-      const count=Math.floor((4+fast*15+drive*6+slip*11)*intensity*factor*
-        (rear?1.3:.5)*load*(.8+.39*lug)+rand())
-      const power=(1.08+fast*2.61+drive*1.19+slip*1.44)*(rear?1:.76)*(.97+.06*lug)
+      const count=Math.floor((4+fast*19+drive*6+slip*10+boost*12)*intensity*factor*
+        (rear?1.3:.5)*load*(.72+.53*lug)+rand())
+      const power=(1.08+fast*2.89+drive*.96+slip*1.44+boost*1.64)*(rear?1:.76)*(.88+.24*lug)
       this.curtains.emit(i,this.time.value,car,w.patch,sign,side,power,slip,
-        (rear?.41:.17)*intensity*load*(.63+.37*fast+.33*drive+.48*slip))
-      // Eject tangentially from the trailing quadrant of the steered wheel.
-      // Grains share the lug's release angle and inherit chassis translation.
-      // From release onward there is only gravity, including during a turn.
+        (rear?.18:.079)*intensity*load*(.71+.29*fast+.26*drive+.33*slip+.46*boost))
+      // Grains peel off the trailing quadrant, with just a fraction of
+      // chassis velocity. After leaving the cleat only gravity acts on them.
       for(let k=0;k<count;k++){
-        const fine=rand()<.68
-        const fan=rand(),angle=.176+.364*fan+(fine?.024:.093)*rand()
+        const fine=rand()<.67
+        const fan=rand(),angle=.17+.46*fan+.053*lug+(fine?.019:.066)*rand()
         const sin=Math.sin(angle),cos=Math.cos(angle)
-        const shoulder=(rand()-.42)*.336
-        const speedOut=power*(fine?.95+rand()*.105:.71+rand()*.77)
+        const shoulder=(rand()-.45)*.324
+        const speedOut=power*(fine?.9+rand()*.18:.72+rand()*.61)
         const lift=speedOut*sin
-        const spray=side*(.35+fan*1.01+shoulder*1.64+rand()*(fine?.28:1.25)+slip*1.24)
+        const spray=side*(.09+fan*.56+shoulder*1.21+rand()*(fine?.2:.51)+slip*.89)
         tmp.copy(w.patch).addScaledVector(axle,side*shoulder)
-          .addScaledVector(back,sign*(RADIUS*sin+rand()*.081))
+          .addScaledVector(back,sign*(RADIUS*sin+rand()*.051))
           .addScaledVector(car.up,RADIUS*(1-cos))
-        dir.copy(car.vel).addScaledVector(back,sign*speedOut*cos)
-          .addScaledVector(axle,spray-(car.drift-car.yaw*c.z)*.36).addScaledVector(car.up,lift)
-        // Suspension heave must not fire a sheet into the ground on landing.
-        dir.y+=clamp(-car.vel.y,-.62,2.8)*.71
-        const time=clamp(2*lift/GRAVITY+.14,.24,3.64)
-        if(fine)this.put(tmp,dir,.047+rand()*.066,-(.23+.76*fan),time)
+        // The grains carried highest by a cleat leave with more forward
+        // momentum. The heavier fraction separates into a lower, longer arc.
+        const carry=(rear?.69:.57)+.14*fan+.149*rand()-(fine?0:.086)
+        dir.copy(car.vel).multiplyScalar(carry).addScaledVector(back,sign*speedOut*cos)
+          .addScaledVector(axle,spray-(car.drift-car.yaw*c.z)*.29).addScaledVector(car.up,lift)
+        dir.y+=clamp(-car.vel.y,-.48,3.6)*carry
+        const time=clamp(2*lift/GRAVITY+.11,.18,3.7)
+        if(fine)this.put(tmp,dir,.013+rand()*.021,-(.24+.76*fan),time)
         else{
-          const glint=shoulder>.116&&(fast>.84||slip>.57)&&rand()<.13
-          this.put(tmp,dir,.006+rand()**2*.029,glint?1.5:rand(),glint?.19+rand()*.2:time)
+          const glint=shoulder>.106&&fast>.78&&rand()<.048
+          this.put(tmp,dir,.004+rand()**2*.014,glint?1.32:rand(),time)
         }
       }
-      if(rand()<factor*intensity*(fast*.012+slip*.132)*(rear?1:.51)){
-        dir.copy(car.vel).addScaledVector(back,sign*power*(.79+rand()*.72))
-          .addScaledVector(axle,side*(.48+rand()*2.4)).addScaledVector(car.up,.79+rand()*1.42)
+      if(rand()<factor*intensity*(fast*.018+slip*.107+boost*.023)*(rear?1:.47)){
+        dir.copy(car.vel).multiplyScalar(.64).addScaledVector(back,sign*power*(.68+rand()*.67))
+          .addScaledVector(axle,side*(.16+rand()*1.18)).addScaledVector(car.up,.52+rand()*1.12)
         this.fragments.kick(w.patch,this.time.value,dir)
       }
     }
   }
   compress(car:Buggy,actor:number,j:number,force:number){
-    const c=car.corners[j],w=this.wheels[actor*4+j]
-    if(!c.touching||!car.active||this.time.value-w.last<.12)return
-    w.last=this.time.value
-    patch.copy(c.center);patch.y=this.course.h(patch.x,-patch.z)+.043
-    if(force>.48)this.curtains.landing(this.time.value,patch,car.vel,force,this.rand)
-    this.shower(patch,.13+force*.31,0,car.vel)
-    this.fragments.spray(patch,this.time.value,.032+.16*force,car.vel)
+    const c=car.corners[j],w=this.wheels[actor*4+j],t=this.time.value,rand=this.rand
+    if(!c.touching||!car.active||t===w.last)return
+    w.last=t
+    patch.copy(c.center);patch.y=this.course.h(patch.x,-patch.z)+.024
+    const side=Math.sign(c.x),count=Math.ceil(3+force*4)
+    const heading=(car.speed<0?Math.PI:0)-car.heading-c.angle
+    for(let k=0;k<count;k++){
+      // Loose fans, not a ring. The outer flange throws a few high clods
+      // while the inner edge traps most of the displaced soil under the car.
+      const a=heading+side*((k+rand())/count*1.96-.26)
+      back.set(Math.sin(a),0,Math.cos(a));axle.set(back.z,0,-back.x)
+      const power=(1.92+2.53*force)*(.78+.47*rand()),rise=.27+rand()*.38
+      dir.set(car.vel.x,0,car.vel.z).multiplyScalar(.21+.39*rand())
+      this.curtains.fan(t,patch,1,1,power,rise,-force*(.19+.16*rand()))
+      const grains=Math.ceil((12+45*force)*(.61+.74*rand()))
+      for(let m=0;m<grains;m++){
+        const u=rand(),speed=power*(.19+.91*u),lift=speed*Math.sin(.096+rise*u)
+        tmp.copy(patch).addScaledVector(axle,(rand()-.44)*.23)
+        dir.set(car.vel.x,0,car.vel.z).multiplyScalar(.19+.44*rand())
+          .addScaledVector(back,speed*Math.cos(.096+rise*u)).addScaledVector(axle,(rand()-.5)*speed*.38)
+        dir.y=lift
+        const fine=rand()<.58
+        this.put(tmp,dir,fine?.014+.029*rand():.006+.019*rand(),fine?-rand():rand(),Math.min(3.8,.09+2*lift/GRAVITY))
+      }
+      this.fragments.touchdown(patch,t,car.vel,back,axle,power,force)
+    }
   }
   bounce(p:T.Vector3,v:T.Vector3,size:number){
     const rand=this.rand
     for(let i=0;i<5+size*70;i++){
       dir.set(rand()-.5,.16+.42*rand(),rand()-.5).addScaledVector(v,.23)
-      this.put(p,dir,.046+rand()*.059,-rand(),.24+.35*rand())
+      this.put(p,dir,.011+rand()*.024,-rand(),.24+.35*rand())
     }
   }
-  // Correlated jets form a fluted ejecta curtain. Stray hot droplets and
-  // the underlying radial skirt share the same point buffer and clock.
   eject(point:T.Vector3){
     const rand=this.rand
     for(let j=0;j<19;j++){
@@ -473,45 +550,125 @@ class Regolith {
         const s=power*(.17+.83*rand()),a=elevation+(rand()-.5)*.16,b=azimuth+(rand()-.5)*.17
         const horizontal=s*Math.cos(a)
         dir.set(horizontal*Math.cos(b),s*Math.sin(a),horizontal*Math.sin(b))
-        const fine=rand()<.44
-        this.put(point,dir,fine?.057+rand()*.097:.009+rand()*.039,fine?-rand():rand(),.96+rand()*1.6)
+        const fine=rand()<.51
+        this.put(point,dir,fine?.022+rand()*.036:.007+rand()*.023,fine?-rand():rand(),.96+rand()*1.6)
       }
     }
   }
-  shower(point:T.Vector3,scale:number,spark=0,velocity?:T.Vector3){
-    const rand=this.rand
-    for(let i=0;i<(spark?246:1090)*scale;i++){
-      const a=rand()*TAU,r=rand()**1.85
-      const s=spark?1.72+r*12.7:(1.15+r*3.25)*(velocity?1+.77*scale:1)
-      const lift=spark?(rand()-(velocity?.34:.03))*s:.37+rand()*(2.45-r)*(.51+Math.min(1,scale))
-      dir.set(Math.sin(a)*s,lift,Math.cos(a)*s)
-      if(velocity){
-        const carry=spark?.63+rand()*.38:.23+rand()*.55
-        dir.x+=velocity.x*carry;dir.z+=velocity.z*carry
-        if(spark)dir.y+=velocity.y*carry
-      }
-      const fine=!spark&&rand()<.56
-      const d=spark?.013+rand()*.036:fine?.061+rand()*.098:.009+rand()*.035
-      this.put(point,dir,d,spark||(fine?-rand():rand()),spark?.12+rand()*.54:Math.min(2.8,2*lift/GRAVITY+.1))
+}
+
+// Thin, tapered exposures of hot metal. Only these few hundred grains need
+// CPU collision tests. Fast particles skip off the slope and cool on contact.
+const SPARKS=384
+class Sparks {
+  private pool=Array.from({length:SPARKS},()=>({
+    p:new T.Vector3(),v:new T.Vector3(),born:0,last:0,life:0,heat:0,width:0,skips:0
+  }))
+  private index=0
+  private count=0
+  private geo=new T.InstancedBufferGeometry()
+  private origin=new T.InstancedBufferAttribute(new Float32Array(SPARKS*3),3).setUsage(T.DynamicDrawUsage)
+  private velocity=new T.InstancedBufferAttribute(new Float32Array(SPARKS*3),3).setUsage(T.DynamicDrawUsage)
+  private flare=new T.InstancedBufferAttribute(new Float32Array(SPARKS*3),3).setUsage(T.DynamicDrawUsage)
+  private mesh:T.Mesh
+  private normal=new T.Vector3()
+  rand=randomSequence(941741)
+  constructor(scene:T.Scene,private course:Course,dust:Regolith){
+    const geo=this.geo,plane=new T.PlaneGeometry()
+    geo.setIndex(plane.index)
+    geo.setAttribute('position',plane.getAttribute('position'))
+    geo.setAttribute('uv',plane.getAttribute('uv'))
+    geo.setAttribute('origin',this.origin);geo.setAttribute('velocity',this.velocity);geo.setAttribute('flare',this.flare)
+    geo.instanceCount=0
+    const material=new T.ShaderMaterial({
+      depthTest:true,depthWrite:false,transparent:true,blending:T.AdditiveBlending,side:T.DoubleSide,
+      uniforms:{travel:dust.travel,viewport:dust.viewport},
+      vertexShader:`
+        uniform float viewport;
+        uniform vec3 travel;
+        attribute vec3 origin,velocity,flare;
+        varying vec2 needle;
+        varying vec3 energy;
+        void main(){
+          vec3 p=(viewMatrix*vec4(origin,1.)).xyz;
+          vec3 dv=mat3(viewMatrix)*(velocity-travel);
+          float depth=max(.1,-p.z);
+          float pixel=2.*depth/(viewport*projectionMatrix[1][1]);
+          vec2 motion=dv.xy+p.xy*dv.z/depth;
+          float speed=length(motion);
+          vec2 axis=motion/max(.0001,speed);
+          float width=clamp(flare.z/pixel,.99,1.86);
+          float exposure=min(.0115,28.*pixel/max(.01,speed));
+          p-=dv*exposure*(1.-uv.y);
+          p.xy+=position.x*vec2(-axis.y,axis.x)*width*pixel*(.31+.69*uv.y);
+          gl_Position=projectionMatrix*vec4(p,1.);
+          needle=vec2(position.x*2.,uv.y);
+          float age=flare.x,heat=flare.y;
+          float visible=smoothstep(.9,2.25,depth)*(1.-smoothstep(38.,79.,depth));
+          vec3 hot=mix(vec3(4.2,1.02,.12),vec3(.66,1.53,2.44),heat);
+          energy=mix(hot,vec3(1.7,.21,.024),age)*visible*(1.-smoothstep(.17,1.,age));
+        }`,
+      fragmentShader:`
+        varying vec2 needle;
+        varying vec3 energy;
+        void main(){
+          float head=smoothstep(.63,.98,needle.y);
+          float edge=1.-smoothstep(.32,1.,abs(needle.x));
+          vec3 color=energy*(.28+.72*needle.y)+vec3(1.,.91,.73)*head*energy.g*1.7;
+          gl_FragColor=vec4(color,edge*smoothstep(0.,.53,needle.y));
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`
+    })
+    material.forceSinglePass=true
+    const mesh=this.mesh=new T.Mesh(geo,material)
+    mesh.renderOrder=6;mesh.frustumCulled=false;scene.add(mesh)
+  }
+  clear(){
+    this.index=this.count=this.geo.instanceCount=0;this.mesh.visible=false
+    this.rand=randomSequence(941741)
+  }
+  put(t:number,p:T.Vector3,v:T.Vector3,heat:number,life:number,width=.008){
+    const b=this.pool[this.index]
+    b.p.copy(p);b.v.copy(v)
+    b.born=b.last=t;b.heat=heat;b.width=width;b.life=life;b.skips=0
+    this.index=(this.index+1)%SPARKS;this.count=Math.min(this.count+1,SPARKS)
+  }
+  tick(t:number){
+    for(let i=0;i<this.count;i++){
+      const b=this.pool[i]
+      if(t-b.born>=b.life||t<=b.last)continue
+      const dt=t-b.last
+      b.last=t;b.p.addScaledVector(b.v,dt);b.p.y-=.5*GRAVITY*dt*dt;b.v.y-=GRAVITY*dt
+      const {x,z}=b.p,h=this.course.h(x,-z)+.006
+      if(b.p.y>h)continue
+      if(b.skips++>=2){b.life=0;continue}
+      b.p.y=h
+      const n=this.normal.set(this.course.h(x-.08,-z)-this.course.h(x+.08,-z),.16,
+        this.course.h(x,-z+.08)-this.course.h(x,-z-.08)).normalize()
+      b.v.addScaledVector(n,-1.46*Math.min(0,n.dot(b.v))).multiplyScalar(.64)
+      b.heat*=.24;b.width*=.69
     }
   }
-  ions(game:Encounter){
-    const rand=this.rand
-    for(const p of game.pulses){
-      if(!p.age)continue
-      const count=Math.ceil(4*p.source.distanceTo(p.end)*STEP/p.duration)
-      for(let i=0;i<count;i++){
-        tmp.lerpVectors(p.source,p.end,clamp((p.age-rand()*STEP)/p.duration))
-        dir.set((rand()-.5)*3.7,(rand()-.34)*3.7,(rand()-.5)*3.7)
-        this.put(tmp,dir,.011+.024*rand(),p.incoming?HOT:COLD,.052+rand()*.18)
-      }
+  sync(t:number){
+    let n=0
+    for(let i=0;i<this.count;i++){
+      const b=this.pool[i],age=t-b.born
+      if(age<0||age>=b.life)continue
+      this.origin.setXYZ(n,b.p.x,b.p.y,b.p.z)
+      this.velocity.setXYZ(n,b.v.x,b.v.y,b.v.z)
+      this.flare.setXYZ(n++,age/b.life,b.heat,b.width)
+    }
+    this.geo.instanceCount=n;this.mesh.visible=n>0
+    if(n)for(const a of [this.origin,this.velocity,this.flare]){
+      a.clearUpdateRanges();a.addUpdateRange(0,n*a.itemSize);a.needsUpdate=true
     }
   }
 }
 
 function flare(scene:T.Scene,texture:T.Texture,color:number){
   const s=new T.Sprite(new T.SpriteMaterial({color,map:texture,transparent:true,
-    blending:T.AdditiveBlending,toneMapped:false,depthWrite:false}))
+    blending:T.AdditiveBlending,toneMapped:false,depthTest:true,depthWrite:false}))
   s.renderOrder=7;s.visible=false;scene.add(s);return s
 }
 
@@ -525,7 +682,7 @@ class Streak {
     const plane=new T.PlaneGeometry()
     const ribbon=(core:boolean)=>{
       const m=new T.ShaderMaterial({
-        transparent:true,depthWrite:false,blending:T.AdditiveBlending,side:T.DoubleSide,toneMapped:false,
+        transparent:true,depthWrite:false,depthTest:true,blending:T.AdditiveBlending,side:T.DoubleSide,toneMapped:false,
         uniforms:{tint:this.tint,phase:this.phase,inner:{value:core}},
         vertexShader:`
           varying vec2 strand;
@@ -556,11 +713,7 @@ class Streak {
               float w=1.-smoothstep(.14,.94,abs(x));
               energy=(vec3(3.15)+tint)*w*(.89+.11*sin(wave*3.));
             }else{
-              float offset=sin(wave)*(.38+.076*sin(7.*meters+phase))*(1.-smoothstep(-.69,0.,meters));
-              vec2 widths=abs(vec2(x-offset,x+offset));
-              vec2 coils=1.-smoothstep(vec2(.009),vec2(.092),widths);
-              float braid=dot(coils,vec2(.5)+vec2(.29,-.29)*cos(wave));
-              energy=tint*(braid*1.06+exp(-x*x*6.)*.19+exp(-x*x*42.)*.54);
+              energy=tint*(exp(-x*x*6.)*.12+exp(-x*x*42.)*.48);
             }
             gl_FragColor=vec4(energy,envelope);
             #include <colorspace_fragment>
@@ -579,30 +732,29 @@ class Streak {
   plot(from:T.Vector3,to:T.Vector3,f:number,cool=this.cool){
     this.show(true)
     const tip=end.lerpVectors(from,to,clamp(f))
-    const length=Math.max(.01,from.distanceTo(tip)),size=Math.min(length,10.4)
+    const length=Math.max(.01,from.distanceTo(tip)),size=Math.min(length,6.3)
     this.phase.value=length*2.65
     if(cool)this.tint.value.setRGB(.028,1.19,3.23)
     else this.tint.value.setRGB(3.25,.53,.067)
     this.flash.material.color.copy(this.tint.value)
-    this.flash.position.copy(tip);this.flash.scale.setScalar(1.52)
+    this.flash.position.copy(tip);this.flash.scale.setScalar(.83)
     dir.copy(to).sub(from).normalize()
     this.core.position.copy(tip).addScaledVector(dir,-.5*size)
     this.core.quaternion.setFromUnitVectors(tmp.set(0,1,0),dir)
     this.halo.position.copy(this.core.position)
     this.halo.quaternion.copy(this.core.quaternion)
-    this.core.scale.set(.083,size,.083)
-    this.halo.scale.set(.69,size,.69)
+    this.core.scale.set(.034,size,.034)
+    this.halo.scale.set(.24,size,.24)
   }
 }
 
-// Conform a small patch to the actual height field once, at contact. The
-// fast annular wave dies away first, leaving a fractured, cooling burn lip.
+// Conform a small patch to the actual height field once, at contact.
 class Scorch {
   private surface:T.Mesh<T.PlaneGeometry,T.ShaderMaterial>
   private birth={value:-20}
   private power={value:1}
   constructor(scene:T.Scene,private course:Course,map:T.Texture,time:{value:number}){
-    const geo=new T.PlaneGeometry(8,8,24,24).rotateX(-Math.PI/2)
+    const geo=new T.PlaneGeometry(3.8,3.8,16,16).rotateX(-Math.PI/2)
     const positions=geo.getAttribute('position') as T.BufferAttribute
     positions.setUsage(T.DynamicDrawUsage)
     const material=new T.ShaderMaterial({
@@ -623,15 +775,12 @@ class Scorch {
           float radius=length(local);
           float grit=texture2D(map,local*.29).r;
           float lumps=texture2D(map,local*.067).r;
-          float r=radius/power+(lumps-.55)*.29+(grit-.55)*.14;
-          float edge=1.-smoothstep(.008,.112,abs(r-.72));
-          float charred=1.-smoothstep(.62,1.19,r);
-          float wave=1.-pow(1.-min(1.,t*1.61),2.);
-          float front=abs(radius-(.15+3.54*wave));
-          float ring=(1.-smoothstep(.015,.18,front))*(1.-wave);
-          float heat=exp(-1.52*t)*edge*(.63+1.61*grit);
-          float alpha=max(charred*(.72+.21*grit)*(1.-smoothstep(7.,11.,t)),ring);
-          vec3 rgb=vec3(.006,.005,.005)+heat*vec3(5.8,1.03,.12)+ring*vec3(4.3,2.57,1.13);
+          float r=radius/power+(lumps-.55)*.57+(grit-.55)*.33;
+          float charred=1.-smoothstep(.27,.87,r);
+          float droplets=smoothstep(.64,.74,grit)*smoothstep(.43,.71,lumps);
+          float heat=exp(-3.6*t)*(1.-smoothstep(.14,.58,r))*(.31+2.56*droplets);
+          float alpha=charred*(.63+.28*grit)*(1.-smoothstep(7.,11.,t));
+          vec3 rgb=vec3(.006,.005,.005)+heat*vec3(4.1,.63,.076);
           gl_FragColor=vec4(rgb,alpha);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -653,52 +802,126 @@ class Scorch {
   }
 }
 
-// The cage is rigid, but the endpoints on the wheels follow each suspension
-// hub. Derive the branching pattern from simulation time for repeatable seeks.
+type Zone='cell'|'hub'|'radiator'
+
+// Strike positions are in the same chassis frame as the exported cell
+// buckle, hub motor and outer converter fins. The simulation reports a hit
+// at the body's centre, so infer the struck side from the other vehicle.
+function contact(out:T.Vector3,car:Buggy,side:number,zone:Zone,rival:boolean){
+  if(zone==='cell')return out.set(side*.49,1.328-RIDE,1.694)
+  if(zone==='hub'){
+    const c=car.corners[side<0?2:3]
+    return out.set(c.x+side*.25,c.y+.033,c.z+.019)
+  }
+  return out.set(side*.26,(rival?.797:.762)-RIDE,rival?2.047:1.977)
+}
+function struckSide(car:Buggy,other:Buggy){
+  const right=axle.set(1,0,0).applyQuaternion(car.q)
+  return tmp.subVectors(other.pos,car.pos).dot(right)<0?-1:1
+}
+function struckZone(g:Encounter,rival:boolean,air:boolean,inFlight=false):Zone{
+  if(!rival&&(!g.arena||g.arena.carrier===0))return 'cell'
+  const hits=(rival?g.hits:g.arena?.hits[1]??0)+(inFlight?1:0)
+  return !air&&hits%3===2?'hub':'radiator'
+}
+
 class Discharge {
-  private points=new T.BufferAttribute(new Float32Array(6*11*6),3).setUsage(T.DynamicDrawUsage)
+  private points=new T.BufferAttribute(new Float32Array(3*9*6),3).setUsage(T.DynamicDrawUsage)
+  private colors=new T.BufferAttribute(new Float32Array(3*9*6),3).setUsage(T.DynamicDrawUsage)
   private arcs:T.LineSegments<T.BufferGeometry,T.LineBasicMaterial>
   private from=new T.Vector3()
   private to=new T.Vector3()
-  constructor(scene:T.Scene,cool:boolean){
+  private born=-10
+  private zone:Zone='radiator'
+  private side=1
+  private air=false
+  private surge=false
+  private glow:T.Sprite
+  constructor(scene:T.Scene,texture:T.Texture,private rival:boolean){
     const geo=new T.BufferGeometry()
-    geo.setAttribute('position',this.points);geo.setDrawRange(0,0)
-    const m=new T.LineBasicMaterial({transparent:true,blending:T.AdditiveBlending,depthWrite:false,toneMapped:false})
-    if(cool)m.color.setRGB(1.1,4.1,8.2)
-    else m.color.setRGB(7.5,2.4,.46)
+    geo.setAttribute('position',this.points);geo.setAttribute('color',this.colors);geo.setDrawRange(0,0)
+    const m=new T.LineBasicMaterial({transparent:true,blending:T.AdditiveBlending,vertexColors:true,
+      depthTest:true,depthWrite:false,toneMapped:false})
     this.arcs=new T.LineSegments(geo,m)
     this.arcs.renderOrder=6;this.arcs.frustumCulled=false;scene.add(this.arcs)
+    this.glow=flare(scene,texture,0xffffff)
   }
-  clear(){this.arcs.visible=false}
-  update(car:Buggy,t:number,remaining:number){
-    const arcs=this.arcs
-    if(!car.active||remaining<=0){this.clear();return}
+  clear(){this.arcs.visible=this.glow.visible=false;this.born=-10}
+  strike(t:number,side:number,zone:Zone,air=false,surge=false){
+    this.born=t;this.side=side;this.zone=zone;this.air=air;this.surge=surge
+  }
+  update(car:Buggy,t:number,light:T.PointLight){
+    const arcs=this.arcs,age=t-this.born,side=this.side,air=this.air
+    if(!car.active||age<0||age>(this.surge?.105:air?.33:.225)){this.clear();return}
+    const frame=Math.floor(t*43),rand=randomSequence((frame+1)*126133)
+    const level=Math.exp(-age*(this.surge?32:air?10:15))*(.72+.48*rand())*(this.surge?.35:1)
     arcs.visible=true;arcs.position.copy(car.pos);arcs.quaternion.copy(car.q)
-    const frame=Math.floor(t*24),rand=randomSequence((frame+1)*126133)
-    arcs.material.opacity=smooth(0,.14,remaining)*(.56+.41*rand())
+    arcs.material.opacity=level
+    const at=contact(this.from,car,side,this.zone,this.rival)
+    const glow=this.glow
+    glow.position.copy(at).applyQuaternion(car.q).add(car.pos)
+    glow.visible=level>.047
+    glow.material.color.setRGB(air?5.8:1.3,air?6.4:1.85,air?7.2:2.34)
+    glow.material.opacity=level
+    glow.scale.setScalar((air?1.46:.69)*(.54+.46*level))
+    // Let the metal itself catch the flash. Leave a light in the scene at
+    // zero intensity between hits, keeping the PBR program count stable.
+    const power=level*(air?3.9:1.42)
+    if(power>light.intensity){
+      light.position.copy(glow.position).add(dir.set(this.zone==='hub'?side*.17:0,.08,.15).applyQuaternion(car.q))
+      light.color.setRGB(.76,.9,1);light.intensity=power
+    }
     let n=0
-    for(let i=0;i<6;i++){
-      if(i<4&&i!==frame%4&&rand()<.37)continue
-      const c=car.corners[i%4],sign=Math.sign(c.x)
-      if(i<4){
-        this.from.set(sign*.56,.97+rand()*.32,c.z*.43)
-        this.to.set(c.x+sign*.17,c.y+rand()*.4,c.z+.32)
-      }else{
-        this.from.set(sign*.72,.49,1.44)
-        this.to.set(i===4?.51:-.51,1.23,.47)
-      }
-      tmp.copy(this.from)
-      for(let j=1;j<=11;j++){
+    const paths=air?3:2
+    for(let i=0;i<paths;i++){
+      if(i&&rand()<.29)continue
+      if(this.zone==='cell')this.to.set(side*(i?.33:.453),(i?1.392:.985)-RIDE,i?1.645:1.79)
+      else if(this.zone==='hub')this.to.set(at.x-.066*side,at.y+(i?-.21:.26),at.z+(i?.115:-.12))
+      else this.to.set(side*(i?.076:.42),(i?.875:.584)-RIDE,this.rival?2.035:1.984)
+      tmp.copy(at)
+      for(let j=1;j<=9;j++){
         this.points.setXYZ(n++,tmp.x,tmp.y,tmp.z)
-        const u=j/11,envelope=Math.sin(Math.PI*u)
-        tmp.lerpVectors(this.from,this.to,u)
-        tmp.x+=((rand()-.5)*.29+(i<4?sign*.31:0))*envelope
-        tmp.y+=((rand()-.5)*.31+.21)*envelope
-        tmp.z+=((rand()-.5)*.28+.18)*envelope
+        const u=j/9,envelope=Math.sin(Math.PI*u)
+        tmp.lerpVectors(at,this.to,u)
+        tmp.x+=((rand()-.5)*.051+(this.zone==='hub'?side*.083:0))*envelope
+        tmp.y+=((rand()-.5)*.066+.033)*envelope
+        tmp.z+=((rand()-.5)*.038+.046)*envelope
         this.points.setXYZ(n++,tmp.x,tmp.y,tmp.z)
+        for(let k=n-2;k<n;k++)this.colors.setXYZ(k,i?.19:2.64,i?.78:3.37,i?1.54:4.2)
       }
     }
-    arcs.geometry.setDrawRange(0,n);this.points.needsUpdate=true
+    arcs.geometry.setDrawRange(0,n);this.points.needsUpdate=this.colors.needsUpdate=true
+  }
+}
+
+// Two narrow ion vents sit between the outer fins of the rear converter.
+// The luminous apertures turn edge-on with the chassis. Their bloom is
+// depth-tested separately and never extends along the body to the driver.
+class Vents {
+  private root=new T.Group()
+  private slots=new T.MeshBasicMaterial({color:0xffffff,toneMapped:false,depthTest:true})
+  private halos:T.Sprite[]=[]
+  constructor(scene:T.Scene,glow:T.Texture){
+    const aperture=new T.PlaneGeometry(.031,.149)
+    for(const sign of [-1,1]){
+      const vent=new T.Mesh(aperture,this.slots)
+      vent.position.set(sign*.251,.762-RIDE,1.962)
+      const halo=flare(scene,glow,0x66bfff)
+      halo.position.copy(vent.position);halo.position.z+=.03
+      halo.scale.set(.65,.53,1);halo.visible=true
+      this.root.add(vent,halo);this.halos.push(halo)
+    }
+    scene.add(this.root);this.clear()
+  }
+  clear(){this.root.visible=false}
+  update(g:Encounter,t:number){
+    const p=g.player
+    this.root.visible=p.active&&g.boosting
+    if(!this.root.visible)return
+    this.root.position.copy(p.pos);this.root.quaternion.copy(p.q)
+    const energy=.88+.12*Math.sin(t*46)+.51*p.boostSurge
+    this.slots.color.setRGB(energy,4.4*energy,8.7*energy)
+    for(const halo of this.halos)halo.material.opacity=.86*energy
   }
 }
 
@@ -713,13 +936,21 @@ export class Effects {
   private burnIndex=0
   private arcs:Discharge[]
   private muzzle:T.Sprite[]
+  private sparks:Sparks
+  private vents:Vents
+  private flashLight=new T.PointLight(0xffffff,0,1.17,2)
+  private nextFault=0
+  private faultSide=1
   constructor(scene:T.Scene,atlas:SunAtlas,private course:Course,gravel:T.Texture,glow:T.Texture,kit:T.Group){
-    this.fragments=new Fragments(scene,kit,course,(p,v,size)=>this.dust.bounce(p,v,size))
+    this.fragments=new Fragments(scene,kit,course,(p,v,size)=>this.dust.bounce(p,v,size),atlas)
     this.dust=new Regolith(scene,atlas,course,this.fragments,this.pulse,this.burst,gravel)
+    this.sparks=new Sparks(scene,course,this.dust)
+    this.vents=new Vents(scene,glow)
     this.trails=Array.from({length:8},()=>new Track(scene,course,gravel,atlas))
     this.streaks=Array.from({length:6},(_,i)=>new Streak(scene,glow,i%2===0))
     this.burns=Array.from({length:6},()=>new Scorch(scene,course,gravel,this.dust.time))
-    this.arcs=[new Discharge(scene,false),new Discharge(scene,true)]
+    this.arcs=[new Discharge(scene,glow,false),new Discharge(scene,glow,true)]
+    scene.add(this.flashLight)
     this.muzzle=[flare(scene,glow,0x84f6ff),flare(scene,glow,0xff7a32)]
     this.hot=flare(scene,glow,0xff4710);this.cold=flare(scene,glow,0x65d8ff);this.light=flare(scene,glow,0xff2e06)
   }
@@ -729,30 +960,73 @@ export class Effects {
     for(const b of this.burns)b.clear()
     for(const a of this.arcs)a.clear()
     for(const s of this.muzzle)s.visible=false
-    this.dust.clear();this.fragments.clear()
+    this.dust.clear();this.fragments.clear();this.sparks.clear();this.vents.clear()
+    this.flashLight.intensity=this.nextFault=0;this.faultSide=1
     this.burnIndex=this.burst.w=this.pulse.w=0
     this.hot.visible=this.cold.visible=this.light.visible=false
+  }
+  private damage(g:Encounter,t:number){
+    const r=g.rival
+    // Live play delivers the strike just after this tick, replay just before.
+    // In either order the initial impact owns the contact until it cools.
+    if(!r.active||g.outro||g.hits<2||g.hitMark>.08||t<this.nextFault)return
+    // The second hit trips an intermittent short until the motor recovers.
+    // Further hits leave hot debris dropping from the damaged drive bay.
+    const failed=g.hits>=3
+    if(!failed&&g.stun<=0)return
+    const rand=this.sparks.rand,damage=g.rivalDamage
+    this.nextFault=t+(.09+rand()**2*.53)*(1-.61*damage)
+    const side=rand()<.77?this.faultSide:-this.faultSide
+    contact(patch,r,side,'radiator',true).applyQuaternion(r.q).add(r.pos)
+    this.arcs[1].strike(t,side,'radiator',false,true)
+    const count=Math.floor(4+rand()*11+damage*13)
+    for(let j=0;j<count;j++){
+      const speed=2.8+rand()*(failed?8.6:4.7)
+      dir.set(side*(rand()-.22)*.37*speed,(rand()-.63)*.64*speed,speed)
+        .applyQuaternion(r.q).addScaledVector(r.vel,.59+.27*rand())
+      this.sparks.put(t,patch,dir,failed?rand()*.26:.53+rand()*.46,.12+rand()*(failed?.42:.18),.004+rand()*.007)
+    }
+    if(failed&&rand()<damage*.52){
+      dir.set(side*(rand()-.31),-.35,2.1+rand()*3.7).applyQuaternion(r.q).addScaledVector(r.vel,.53)
+      this.fragments.kick(patch,t,dir)
+    }
   }
   tick(game:Encounter,advanceLight=false){
     if(advanceLight){
       const decay=Math.exp(-12*STEP)
       this.burst.w*=decay;this.pulse.w*=decay
     }
-    this.dust.time.value=game.elapsed+game.outro
-    this.fragments.tick(this.dust.time.value,false)
+    const t=this.dust.time.value=game.elapsed+game.outro
+    this.fragments.tick(t,false);this.sparks.tick(t)
     this.dust.trail(game.player,1);this.dust.trail(game.rival,1,1)
-    this.dust.ions(game)
-    if(game.stun>0&&game.rival.active&&game.outro===0){
-      const r=game.rival,rand=this.dust.rand
-      const c=r.corners[Math.floor(rand()*4)]
-      tmp.set(c.x,.29+rand()*.58,c.z).applyQuaternion(r.q).add(r.pos)
-      for(let j=0;j<4;j++){
-        dir.set(rand()*5-2.5,rand()*3.6-.84,rand()*4.6-1.3).addScaledVector(r.vel,.68)
-        this.dust.put(tmp,dir,.014+rand()*.029,COLD,.12+rand()*.4)
-      }
-    }
+    this.damage(game,t)
     for(let j=0;j<4;j++){
       this.trails[j].tick(game.player,j);this.trails[j+4].tick(game.rival,j)
+    }
+  }
+  private strike(g:Encounter,rival:boolean,air:boolean,t:number){
+    const car=rival?g.rival:g.player,source=rival?g.player:g.rival
+    if(!car.active)return
+    const side=struckSide(car,source),rand=this.sparks.rand
+    const zone=struckZone(g,rival,air)
+    contact(patch,car,side,zone,rival).applyQuaternion(car.q).add(car.pos)
+    this.arcs[rival?1:0].strike(t,side,zone,air)
+    if(rival){this.faultSide=side;this.nextFault=t+.29+rand()*.13}
+    const v=rival?this.pulse:this.burst
+    v.set(patch.x,patch.y,patch.z,air?1.61:.41)
+    // A graze shaves metal in the direction of travel. An air hit ejects
+    // a hollow, hotter cone of slag, aimed away from the struck hardware.
+    const count=air?123:51+Math.floor(15*rand())
+    for(let j=0;j<count;j++){
+      const angle=TAU*rand(),speed=(air?9:4)+rand()**1.6*(air?18:12)
+      const spread=air?.49+.37*rand():.19+.69*rand()**1.32
+      const x=spread*Math.cos(angle),y=spread*Math.sin(angle)
+      const lateral=zone==='hub'?.98:zone==='cell'?.72:.51
+      dir.set(side*(lateral+x),y-(air?.04:.24),1.-lateral*x)
+        .normalize().multiplyScalar(speed).applyQuaternion(car.q).addScaledVector(car.vel,.65+.35*rand())
+      const heat=air?.39+.61*rand():rand()**3*.72
+      const life=.084+rand()**1.39*(air?.47:.31)
+      this.sparks.put(t,patch,dir,heat,life,.003+rand()**2*(air?.012:.009))
     }
   }
   event(e:Signal,g:Encounter){
@@ -760,44 +1034,52 @@ export class Effects {
     const p=e.point,strength=e.strength??1,t=g.elapsed+g.outro
     this.dust.time.value=t
     if(e.cue==='impact'){
-      const floor=this.course.h(p.x,-p.z)
+      const floor=this.course.h(p.x,-p.z),rand=this.sparks.rand
       if(p.y<floor+.52){
         patch.set(p.x,floor+.055,p.z)
-        this.fragments.spray(patch,t,.88*strength)
-        this.dust.eject(patch);this.dust.shower(patch,strength)
+        this.fragments.spray(patch,t,.71*strength)
+        this.dust.eject(patch)
         this.burns[this.burnIndex++%this.burns.length].mark(patch,t,strength)
       }else patch.copy(p)
-      this.dust.shower(patch,1.18,HOT)
-      this.burst.set(patch.x,patch.y+.26,patch.z,7.8)
+      for(let i=0;i<42*strength;i++){
+        const a=TAU*rand(),s=2.4+rand()*11
+        dir.set(s*Math.sin(a),s*(.06+.65*rand()),s*Math.cos(a))
+        this.sparks.put(t,patch,dir,rand()*.28,.1+rand()*.27)
+      }
+      this.burst.set(patch.x,patch.y+.16,patch.z,3.7)
     }else if(e.cue==='hit'||e.cue==='stagger'){
-      const hit=e.cue==='hit',actor=hit?g.player:g.rival
-      tmp.copy(p);tmp.y+=.49
-      this.dust.shower(tmp,1.34+.32*strength,hit?HOT:COLD,actor.vel)
-      this.dust.shower(tmp,.31,hit?COLD:HOT,actor.vel)
-      const v=hit?this.burst:this.pulse
-      v.set(tmp.x,tmp.y,tmp.z,8.1)
-    }else if(e.cue==='land'||e.cue==='bump'){
-      const actor=e.actor===1?1:0
-      for(let j=0;j<4;j++)this.dust.compress(actor?g.rival:g.player,actor,j,strength)
+      this.strike(g,e.cue==='stagger',strength>1,t)
+    }else if(e.cue==='bump'){
+      const actor=e.actor===1?1:0,car=actor?g.rival:g.player
+      for(let j=0;j<4;j++)if(car.corners[j].load>GRAVITY)this.dust.compress(car,actor,j,strength*.56)
     }else if(e.cue==='fire'||e.cue==='incoming'){
-      const fire=e.cue==='fire',v=fire?this.pulse:this.burst
-      v.set(p.x,p.y,p.z,3.25)
-      this.dust.shower(p,.115,fire?COLD:HOT,fire?g.player.vel:g.rival.vel)
+      const v=e.cue==='fire'?this.pulse:this.burst
+      v.set(p.x,p.y,p.z,.86)
     }
   }
   update(g:Encounter,dt:number,height:number){
     const t=this.dust.time.value
     this.dust.travel.value.copy(g.player.vel)
     this.dust.viewport.value=height
-    this.dust.sync();this.fragments.sync()
+    this.dust.sync();this.fragments.sync();this.sparks.sync(t)
     for(const track of this.trails)track.sync()
     for(const b of this.burns)b.update(t)
-    this.arcs[0].update(g.player,t,g.arena?.drag[0]??g.hitFlash*.61)
-    this.arcs[1].update(g.rival,t,g.outro?0:g.stun)
+    this.flashLight.intensity=0
+    this.vents.update(g,t)
+    this.arcs[0].update(g.player,t,this.flashLight)
+    this.arcs[1].update(g.rival,t,this.flashLight)
     let i=0
     for(const p of g.pulses){
       if(i===this.streaks.length)break
-      this.streaks[i++].plot(p.source,p.end,p.age/p.duration,!p.incoming)
+      const car=p.incoming?g.player:g.rival
+      let target=p.end
+      if(p.hit&&car.active){
+        const side=struckSide(car,p.incoming?g.rival:g.player)
+        const zone=struckZone(g,!p.incoming,p.air,true)
+        target=contact(patch,car,side,zone,!p.incoming).applyQuaternion(car.q)
+          .add(car.pos).addScaledVector(car.vel,p.duration-p.age)
+      }
+      this.streaks[i++].plot(p.source,target,p.age/p.duration,!p.incoming)
     }
     for(;i<this.streaks.length;i++)this.streaks[i].show(false)
     for(let j=0;j<2;j++){
@@ -809,8 +1091,8 @@ export class Effects {
       else if(j)s.position.set(0,1.23,0)
       else s.position.set(-.44,1.18,.44)
       s.position.applyQuaternion(actor.q).add(actor.pos)
-      s.material.opacity=intensity*2.47
-      s.scale.set(1.63+5.1*intensity,.19+.24*intensity,1)
+      s.material.opacity=intensity*1.73
+      s.scale.set(.41+.82*intensity,.22+.4*intensity,1)
     }
     this.light.visible=g.rival.active&&g.warning>0
     if(this.light.visible){
@@ -821,7 +1103,7 @@ export class Effects {
     const flash=(s:T.Sprite,v:T.Vector4)=>{
       v.w*=Math.exp(-12*dt);s.visible=v.w>.029
       if(!s.visible)return
-      s.position.set(v.x,v.y,v.z);s.material.opacity=Math.min(1.4,v.w);s.scale.setScalar(Math.sqrt(v.w)*2.2)
+      s.position.set(v.x,v.y,v.z);s.material.opacity=Math.min(1.1,v.w);s.scale.setScalar(Math.sqrt(v.w)*.79)
     }
     flash(this.hot,this.burst);flash(this.cold,this.pulse)
   }
