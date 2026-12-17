@@ -15,26 +15,30 @@ export interface SoundFrame {
   end:boolean
   elevation?:number
 }
-export interface SoundEvent {cue:Cue|'begin'|'cut'|'verdict'|'fade'; strength:number;side:number;t:number;win:boolean;actor?:number}
+export interface SoundEvent {cue:Cue|'begin'|'cut'|'verdict'|'fade'; strength:number;side:number;t:number;win:boolean;actor?:number;hitLevel?:number}
 export type Score = (SoundFrame|SoundEvent)[]
+const RIVAL_RANGE=42,SIDE_SCALE=.071
 export function hear(g:Encounter):SoundFrame {
   const car=g.player,r=g.rival
   const side=(r.x-car.x)*Math.cos(car.heading)+(car.s-r.s)*Math.sin(car.heading)
   return {t:g.elapsed,v:Math.abs(car.speed),slide:Math.abs(car.drift),ground:car.ground/4,load:car.compression,elevation:car.pos.y,
-    shock:car.shock,warning:g.warning,side:clamp(side*.071,-.74,.74),
-    near:r.active&&!g.hidden?clamp(1-car.pos.distanceTo(r.pos)/42):0,critical:g.energy<=20,end:g.state!=='running'}
+    shock:car.shock,warning:g.warning,side:clamp(side*SIDE_SCALE,-.74,.74),
+    near:r.active&&!g.hidden?clamp(1-car.pos.distanceTo(r.pos)/RIVAL_RANGE):0,critical:g.energy<=20,end:g.state!=='running'}
 }
 export function listen(g:Encounter,s:Signal):SoundEvent {
   const p=g.player,o=s.point??g.rival.pos
   const lateral=(o.x-p.x)*Math.cos(p.heading)+(o.z+p.s)*Math.sin(p.heading)
-  return {t:g.elapsed,cue:s.cue,actor:s.actor,strength:s.actor===1?(s.strength??1)*.19:s.strength??1,
+  const event:SoundEvent={t:g.elapsed,cue:s.cue,actor:s.actor,strength:s.actor===1?(s.strength??1)*.19:s.strength??1,
     side:clamp(lateral*.08,-.77,.77),win:g.state==='delivered'||g.state==='won'}
+  // Match physical damage even if playback starts partway through a run.
+  if(s.cue==='stagger')event.hitLevel=g.airborneHits?3:clamp(g.hits,1,3)
+  return event
 }
 export const begin:SoundEvent={cue:'begin',strength:1,t:0,side:0,win:false}
 interface Layer {gain:AudioParam;frequency:AudioParam}
 type Voice = 'sine'|'triangle'|'motor'|'strings'
 const EPS=.00001, D=73.4162 // D2
-const CHAIN=5.5 // Encounter's skill combo window
+const CHAIN=5.5 // Vary discharges within the skill combo window.
 const note=(steps:number)=>D*2**(steps/12)
 const pattern=[0,12,7,null,0,15,12,7,0,12,7,14,0,null,9,7]
 
@@ -123,25 +127,32 @@ class Suit {
   private readonly contactFX:GainNode
   private readonly room:GainNode
   private readonly pulse:BiquadFilterNode
+  private readonly rival:StereoPannerNode
   private readonly noise:AudioBuffer
   private readonly motor:PeriodicWave
   private readonly strings:PeriodicWave
   private readonly layers
   private readonly rand=randomSequence(59342)
+  private readonly foley=randomSequence(74183)
   private readonly sources:AudioScheduledSourceNode[]=[]
   private lastBeep=0;private lastHeart=0;private lastShock=0;private lastWarn=0
   private previous?:SoundFrame
   private airborne=false
   private lift=0
+  private nextTick=Infinity
+  private nextCreak=0
+  private breathAt:number
+  private breathPhase=.08
   private stoppedAt=Infinity
   private beat=-1
   private lastLand=-1
   private tension=0
   private lastFire=-Infinity;private shots=0;private shotMode=0
-  private lastHit=-Infinity;private hits=0
+  private lastHit=-Infinity;private hitLevel=0
   private lastPip=-Infinity
 
   constructor(private readonly ctx:BaseAudioContext,dest:AudioNode,t:number){
+    this.breathAt=t
     const data=buffers.get(ctx)??synthesize(ctx)
     buffers.set(ctx,data)
     this.noise=data.noise
@@ -159,6 +170,7 @@ class Suit {
     this.pulse=ctx.createBiquadFilter();this.pulse.type='lowpass'
     this.pulse.frequency.value=225;this.pulse.Q.value=1.3
     this.pulse.connect(this.hull)
+    this.rival=ctx.createStereoPanner();this.rival.connect(this.hull)
     const wave=(partials:number[])=>ctx.createPeriodicWave(new Float32Array(partials.length),new Float32Array(partials))
     this.motor=wave([0,1,.49,.22,.11,.036,.079,.024,.04])
     this.strings=wave([0,1,.38,.27,.14,.09,.065,.037,.022,.015])
@@ -185,18 +197,20 @@ class Suit {
     road.connect(level).connect(this.hull);road.start(t);this.sources.push(road)
     this.layers={
       tread:{gain:level.gain,frequency:road.playbackRate},
-      mask:loop(343,'bandpass',-.18,3.2),breath:loop(641,'bandpass',-.09,2.1),
-      intake:loop(1210,'bandpass',.13,5.3),comm:loop(2020,'bandpass',.29,4,this.out),
+      mask:loop(343,'bandpass',-.24,3.2),breath:loop(641,'bandpass',-.12,2.1),
+      intake:loop(1210,'bandpass',.21,5.3),comm:loop(2020,'bandpass',.69,4,this.out),
       chassis:loop(115,'lowpass',0,6.8,this.hull),
       treadL:loop(366,'bandpass',-.85,3.2,this.hull),treadR:loop(441,'bandpass',.85,3.6,this.hull),
       skidL:loop(852,'bandpass',-.91,2.2,this.hull),skidR:loop(1350,'bandpass',.91,1.8,this.hull),
       torque:loop(34,'motor',0,1,this.hull),
-      driveL:loop(136,'motor',-.86,1,this.hull),driveR:loop(138,'triangle',.86,1,this.hull),
+      driveL:loop(136,'motor',-.90,1,this.hull),driveR:loop(138,'triangle',.90,1,this.hull),
       inverter:loop(370,'sine',.13,1,this.hull),
       seat:loop(39,'sine',0,1,this.hull),
       pedal:loop(D/2,'motor',0,1,this.hull),
       fifth:loop(D*1.5,'strings',-.75,1,this.hull),octave:loop(D*2,'strings',.75,1,this.hull),
-      glassL:loop(D*8,'sine',-.72,1,this.room),glassR:loop(D*12,'sine',.72,1,this.room)
+      glassL:loop(216,'sine',-.76,1,this.room),glassR:loop(327,'sine',.76,1,this.room),
+      vent:loop(750,'bandpass',-.72,2.6),
+      rotor:loop(184,'motor',0,1,this.rival),coil:loop(640,'bandpass',0,4,this.rival)
     }
   }
 
@@ -262,33 +276,74 @@ class Suit {
   private contact(t:number,air:boolean){
     if(air===this.airborne)return
     this.airborne=air
-    if(air)this.lift=t
+    if(air){
+      this.lift=t
+      this.nextTick=t+.31+.43*this.foley()
+    }
     // About -26 dB after 9 ms, then silence. The helmet stays live.
     this.hull.gain.setTargetAtTime(air?0:1,t,air?.003:.021)
     this.contactFX.gain.setTargetAtTime(air?0:1,t,air?.003:.0015)
   }
 
-  private helmet(f:SoundFrame,t:number){
-    const s=this.layers,stress=f.critical?1.25:1
-    // The valve opens quickly, then the flow dies away before the next
-    // breath. The mask and throat resonances lag the intake at the mic.
-    const phase=(t*.249+Math.sin(t*.79)*.027+.058)%1
-    const inhale=phase<.46,u=inhale?phase/.46:(phase-.46)/.54
-    const x=u*(inhale?7.1:4.9),flow=x*Math.exp(1-x)*(1-u*u)
-    const depth=flow*stress*(this.airborne?1.1:.48)*(1+.099*Math.sin(t*19.1)+.071*Math.sin(t*14))
-    change(s.mask,t,387-63*flow,(inhale?.071:.089)*depth,.098)
-    change(s.breath,t,571+(inhale?184:-73)*flow,(inhale?.094:.116)*depth,.059)
-    change(s.intake,t,1164+(inhale?117:48)*flow+18*Math.sin(t*11),(inhale?.196:.16)*depth,.037)
-    change(s.comm,t,1827+f.near*389,.003+f.near*.002)
-    // Let the two faint helmet partials show through between breaths.
-    const glass=this.airborne&&!f.end?1.36-.58*flow:0
-    change(s.glassL,t,D*8-.36+.47*Math.sin(t*.81),glass*.0071,this.airborne?.17:.08)
-    change(s.glassR,t,D*12+.67-.63*Math.sin(t*.68),glass*.0056,this.airborne?.28:.09)
+  // A dry plate mode and a tiny, brighter contact. The skid plate goes
+  // through the contact gate, but the unloaded strut can ring into flight.
+  private tick(t:number,pan:number,a:number,bus:AudioNode){
+    const hz=1420+2580*this.foley()
+    this.grit(t,hz*1.7,.024,.27*a,pan,bus,1.4,hz,.0005)
+    this.tone(t,hz,hz*.984,.073,.046*a,pan,bus,'sine',.0007)
+    this.tone(t+.002,hz*.48,hz*.47,.052,.029*a,pan,bus,'sine',.001)
+  }
+  private unload(t:number){
+    const pan=this.foley()<.5?-.71:.71
+    this.tone(t+.009,258,129,.145,.093,pan,this.eventBus,'motor',.003)
+    this.grit(t+.011,815,.071,.26,pan,this.eventBus,1.6,302)
+    this.tick(t+.035+.035*this.foley(),-pan,.9,this.eventBus)
   }
 
-  private drive(f:SoundFrame,t:number,speed:number){
+  private helmet(f:SoundFrame,t:number){
+    const s=this.layers,air=this.airborne&&!f.end
+    // Integrate on the audio clock so changes in effort never skip a breath.
+    const stress=f.critical||f.warning>0?1:clamp(1-(t-Math.max(this.lastFire,this.lastHit))/2.3)
+    const rate=.196+.053*clamp(f.v/22)+.032*stress+.008*Math.sin(t*1.31)
+    this.breathPhase=(this.breathPhase+Math.max(0,t-this.breathAt)*rate)%1
+    this.breathAt=t
+    const phase=this.breathPhase,inhale=phase<.42,u=inhale?phase/.42:(phase-.42)/.58
+    const x=u*(inhale?11.5:10.5),flow=x*Math.exp(1-x)*(1-u*u)
+    const depth=flow*(air?1.06:.24)*(1+.05*stress+.094*Math.sin(t*19.1)+.063*Math.sin(t*14))
+    // The intake valve opens first. Slower, lower throat and mask modes
+    // follow it, with a warmer, longer exhalation close to the microphone.
+    change(s.mask,t,392-84*flow,(inhale?.159:.244)*depth,.076)
+    change(s.breath,t,567+(inhale?236:-94)*flow,(inhale?.185:.288)*depth,.048)
+    change(s.intake,t,1120+(inhale?283:77)*flow+26*Math.sin(t*11),(inhale?.336:.21)*depth,.026)
+    change(s.comm,t,1827+f.near*389,.013+f.near*.003)
+    change(s.vent,t,719+85*flow+36*Math.sin(t*2.3),.026+.006*flow,.11)
+    const glass=air?1.16-.48*flow:0
+    change(s.glassL,t,216+.91*Math.sin(t*.81),glass*.0036,air?.13:.08)
+    change(s.glassR,t,327-1.3*Math.sin(t*.68),glass*.0027,air?.21:.09)
+    if(air&&t>=this.nextTick){
+      this.tick(t,(this.foley()<.5?-1:1)*(.46+.44*this.foley()),.29+.32*this.foley(),this.eventBus)
+      this.nextTick=t+.54+.93*this.foley()
+    }
+  }
+
+  private proximity(f:SoundFrame,t:number,dt:number){
+    // Range controls level, lateral separation controls bearing. Suppress
+    // the false Doppler jump when the rival spawns or clears an occluder.
+    const near=f.near,prev=this.previous?.near
+    if(!near&&!prev)return
+    const closing=prev&&near&&dt?clamp((near-prev)*4.2/dt,-1,1):0
+    const hz=148+49*near+23*closing+2.7*Math.sin(t*5.1)
+    const level=near**4*(1+.092*Math.sin(t*23.4))
+    // Estimate the sine of the bearing from lateral and radial distance.
+    // A close pass can be hard to one side even at two metres of separation.
+    const bearing=f.side/Math.max(.18,RIVAL_RANGE*SIDE_SCALE*(1-near))
+    this.rival.pan.setTargetAtTime(clamp(bearing,-.95,.95),t,.046)
+    change(this.layers.rotor,t,hz,.081*level,.1)
+    change(this.layers.coil,t,hz*3.18,.192*level,.077)
+  }
+
+  private drive(f:SoundFrame,t:number,speed:number,dt:number){
     const s=this.layers,prev=this.previous
-    const dt=prev?clamp(f.t-prev.t,0,.1):0
     const accel=prev&&dt?clamp((f.v-prev.v)/dt/6,-1,1):0
     const load=clamp(f.load*.58),slip=clamp(f.slide*.57),shock=clamp(f.shock)
     const support=.73+.27*clamp(f.load)
@@ -298,9 +353,9 @@ class Suit {
     const torque=.46+.59*load+.36*Math.abs(accel)
     const strain=Math.sin(t*8.1)*.43+Math.sin(t*3.7)*.57
     const hub=33+55*speed+19*overdrive+load*1.3+accel*3.6+2.2*slip+strain*.43
-    const whine=roll*(.004+.014*torque+.008*load+.009*Math.abs(accel)+.018*overdrive)
-    change(s.seat,t,39+overdrive*13,roll*.074*overdrive,.085)
-    change(s.torque,t,hub,roll*.048*torque,.054)
+    const whine=roll*(.004+.014*torque+.008*load+.009*Math.abs(accel)+.024*overdrive)
+    change(s.seat,t,39+overdrive*13,roll*.081*overdrive,.085)
+    change(s.torque,t,hub,roll*.051*torque,.054)
     change(s.driveL,t,hub*(2.97+.025*load),whine,.048)
     change(s.driveR,t,hub*(3.035+.055*slip-.023*load),whine,.048)
     change(s.inverter,t,hub*9.98+strain*2.8,roll*(.003+.003*load+.009*Math.max(0,accel)),.042)
@@ -314,10 +369,11 @@ class Suit {
     change(s.skidR,t,900+733*speed-216*strain,skid*.097,.023)
     // Probability of a cluster in this frame. No fixed-rate emitter on
     // smooth ground, and a slow display doesn't multiply the event rate.
-    const activity=clamp(f.load-1.14)+slip**1.4+shock*1.5
+    const activity=.12*roll+clamp(f.load-1.14)+slip**1.4+shock*1.5
     if(roll>.16&&activity>0&&dt>0&&this.rand()<1-Math.exp(-5.4*activity*dt)){
-      const pan=(this.rand()-.5)*1.73
+      const pan=(this.foley()<.5?-1:1)*(.51+.43*this.foley())
       const count=1+Math.floor(this.rand()**2*(2+activity))
+      this.tick(t,pan,roll*(.41+.61*this.foley()),this.hull)
       for(let i=0;i<count;i++){
         this.ping(t+i*(.009+.03*this.rand()),(.041+.106*this.rand()**2)*drum/(1+i*.39),pan+.43*(this.rand()-.5))
       }
@@ -326,15 +382,20 @@ class Suit {
     if((shock>.32||flex>.24)&&t>this.lastShock&&t-this.lastLand>.36){
       this.bump(t,Math.max(.68*shock,.51*flex),this.rand()*1.7-.85)
       this.lastShock=t+.16+.25*this.rand()
+    }else if(dt>0&&roll>.24&&t>this.nextCreak&&t-this.lastLand>.43&&(f.load>1.56||slip>.62)){
+      const pan=this.foley()<.5?-.68:.68,hz=264+117*this.foley()
+      const a=roll*clamp((f.load-1)*.6+slip,.42,1)
+      this.grit(t,hz,.29,.34*a,pan,this.hull,7.5,hz*.62,.034)
+      this.tone(t+.018,hz*1.07,hz*.68,.22,.037*a,pan,this.hull,'strings',.046)
+      this.nextCreak=t+.43+.67*this.foley()
     }
   }
 
-  private music(f:SoundFrame,t:number,speed:number){
+  private music(f:SoundFrame,t:number,speed:number,dt:number){
     const s=this.layers,air=this.airborne
     const tide=Math.sin(t*.81+.18*Math.sin(t*1.32))
     const height=clamp((f.elevation??0)*.14,-1,1)
     const target=clamp(f.near*.97+(f.warning>0?.56:0))
-    const dt=this.previous?clamp(f.t-this.previous.t,0,.1):.033
     this.tension+=(target-this.tension)*(1-Math.exp(-dt*(f.warning>0?9:target>this.tension?3:1.4)))
     const pedal=.01+.011*speed+.005*tide+.004*height
     change(s.pedal,t,D*.5+tide*.043,pedal,.35)
@@ -367,14 +428,16 @@ class Suit {
   frame(f:SoundFrame,t:number){
     if(this.stoppedAt!==Infinity)return
     const air=f.ground===0,flight=this.airborne?t-this.lift:0
+    if(air&&!f.end&&!this.airborne&&this.previous?.ground&&t-this.lastLand>.32)this.unload(t)
     this.contact(t,air||f.end)
     this.helmet(f,t)
     if(f.end)return
-    const speed=clamp(f.v/16.8)
+    const speed=clamp(f.v/16.8),dt=this.previous?clamp(f.t-this.previous.t,0,.1):0
     // Replays and remote frames may cross touchdown without a land event.
     if(!air&&flight>.18&&t-this.lastLand>.25)this.land(t,clamp(flight*.49,.2,1.4),0)
-    if(!air)this.drive(f,t,speed)
-    this.music(f,t,speed)
+    this.proximity(f,t,dt)
+    if(!air)this.drive(f,t,speed,dt)
+    this.music(f,t,speed,this.previous?dt:.033)
     this.previous=f
     if(f.warning>0&&(!this.lastWarn||t>this.lastBeep)){
       const rise=clamp(1-f.warning/1.16),hz=664+rise*331
@@ -394,11 +457,15 @@ class Suit {
     this.grit(t+.005,2360,.21,.086*level,pan,this.room,1.45,1312)
     this.grit(t+.168,777,.06,.19*level,pan,this.room,1.9)
   }
-  private pip(t:number,pan:number,level:number,hz=2475){
+  private pip(t:number,pan:number,level:number,hz=2475,hold=0){
     // Several skill signals can describe the same hit. Key the radio once.
     if(t-this.lastPip<.18)return
     this.lastPip=t
-    this.tone(t,hz,hz,.078,level,pan,this.eventBus,'sine',.006)
+    const key=this.oscillator('sine')
+    const amp=this.envelope(t,.078+hold,level,.006,pan,this.eventBus)
+    if(hold)amp.gain.setValueAtTime(level,t+.006+hold)
+    key.frequency.value=hz
+    key.connect(amp);key.start(t);key.stop(t+.084+hold)
   }
   private bump(t:number,a:number,pan:number){
     const pitch=.82+.35*this.rand()
@@ -478,36 +545,60 @@ class Suit {
     // Pan the suit's synthesized threat cue across the helmet.
     const p=this.ctx.createStereoPanner()
     const start=Math.abs(side)<.09?.61:side
-    p.pan.setValueAtTime(start,t);p.pan.linearRampToValueAtTime(-start,t+.211)
-    p.connect(this.room)
-    this.grit(t,3180,.44,.35,0,p,1.6,324,.053)
-    this.tone(t,1344,186,.47,.102,0,p,'triangle',.039)
-    this.tone(t+.029,331,65,.36,.152,0,p,'sine',.018)
+    p.pan.setValueAtTime(start,t);p.pan.linearRampToValueAtTime(-start,t+.174)
+    // Keep the dry sweep ahead of the reflections in the opposite ear.
+    const send=this.ctx.createGain();send.gain.value=.23
+    p.connect(send).connect(this.room)
+    p.connect(this.eventBus)
+    this.grit(t,3180,.48,.285,0,p,1.6,324,.053)
+    this.tone(t,1344,186,.54,.083,0,p,'triangle',.039)
+    this.tone(t+.029,331,65,.48,.117,0,p,'sine',.09)
   }
-  private hit(t:number,side:number,air:boolean,received:boolean){
+  private hit(t:number,event:SoundEvent){
     this.duck(t,.34)
-    this.hits=t-this.lastHit<CHAIN?this.hits+1:1
     this.lastHit=t
-    const step=Math.min(2,this.hits-1),pitch=(1.09-.095*step)*(.92+.16*this.rand())
-    const weight=received?1.1:air?.97:.83+.16*step
-    const end=air?36:49-step*5,dur=air?.63:.49+.104*step
-    // A received strike is inside the hull. A confirmed hit travels back
-    // from the target's side, folding down into a deep, wider air-hit tail.
-    this.tone(t,(received?158:air?85:112)*pitch,end,dur,.56*weight,side*.65,this.eventBus)
-    this.grit(t,(received?1640:air?441:810)*pitch,.18+.04*step,.96*weight,side,this.room,1.7,214)
-    this.tone(t+.016,(air?202:354)*pitch,air?67:121,dur*.61,.27*weight,-side,this.room,'motor',.014)
-    this.grit(t+.031,426*pitch,dur*.71,1.27*weight,-side,this.room,1.18,99,.025)
-    if(step||air){
-      const hz=air?62:177*pitch
-      this.tone(t+.048,hz,air?42:83,dur*.77,.32*weight,-side*.86,this.eventBus,'triangle',.024)
+    const {side}=event,pitch=.94+.12*this.rand()
+    if(event.cue==='hit'){
+      // A blow inside our own hull must never advance the rival's damage.
+      this.tone(t,158*pitch,48,.51,.56,side,this.eventBus)
+      this.grit(t,1640*pitch,.18,1.04,.56,this.room,1.7,214)
+      this.grit(t+.007,2415*pitch,.17,.55,-.47,this.room,2.8,438)
+      this.tone(t+.016,354*pitch,121,.33,.29,-.61,this.room,'motor',.014)
+      this.grit(t+.031,426*pitch,.35,1.32,.62,this.room,1.18,99,.025)
+      return
     }
-    if(air||step===2){
-      this.grit(t+.104,air?814:1382,dur*.63,.92*weight,side,this.room,3.7,260,.032)
-      this.tone(t+.116,air?133:234,air?92:146,dur*.93,.23*weight,side,this.room,'strings',.059)
-      this.tone(t+.075,air?57:73,air?38:51,air?.51:.82,.221*weight,-side*.56,this.eventBus,'motor',.068)
+    // Older scores only carry strength. Count confirmed strikes across
+    // quiet stretches just as the physical stagger does, even after a miss.
+    this.hitLevel=event.strength>1?3:(event.hitLevel??Math.min(3,this.hitLevel+1))
+    if(this.hitLevel===1){
+      // Rail crack and a very short, localized electrical double snap.
+      this.tone(t,169*pitch,76,.31,.45,side*.7,this.eventBus)
+      this.grit(t,2340*pitch,.099,.94,side,this.room,1.6,436,.001)
+      this.tone(t+.006,1453*pitch,318,.107,.176,side,this.room,'triangle',.001)
+      this.grit(t+.017,641,.178,.81,-side*.48,this.room,1.25,177)
+      this.grit(t+.044,4721*pitch,.051,.72,side,this.eventBus,2.4,1550,.0007)
+      return
     }
-    if(received)this.grit(t+.007,2415*pitch,.17,.55,-.47,this.room,2.8,438)
-    else this.pip(t+.116,side*.55,air?.013:.017,air?2525:2475)
+    const overload=this.hitLevel>=3
+    // The chassis folds in two stages. The sparks spread across the
+    // helmet at widening intervals as the arc dies out.
+    this.tone(t,(overload?89:119)*pitch,overload?34:48,overload?.91:.59,overload?.61:.52,side*.58,this.eventBus)
+    this.grit(t,1096*pitch,.27,1.12,side,this.room,1.43,196)
+    this.tone(t+.018,364*pitch,128,.37,.273,-side,this.room,'motor',.014)
+    this.grit(t+.042,494*pitch,.34,1.29,-side,this.room,1.37,121,.019)
+    this.tone(t+.067,overload?68:166,overload?39:84,overload?.77:.47,.32,-side,this.eventBus,'triangle',.018)
+    for(let i=0;i<7;i++){
+      const at=t+.067+.009*i*i+.012*this.rand(),pan=side*(i%3===1?-.83:1.17)
+      this.grit(at,2480+2740*this.rand(),.044+.026*this.rand(),.54/(1+i*.29),pan,this.room,2.1,859,.0008)
+    }
+    if(overload){
+      // The two inverter tones converge over the sub decay. Key the
+      // Quindar confirmation once, clear of the initial transient.
+      this.tone(t+.022,1320*pitch,1580,.61,.056,side,this.room,'triangle',.111)
+      this.tone(t+.056,1883*pitch,1596,.53,.039,-side,this.room,'sine',.095)
+      this.grit(t+.084,1360,.54,.83,-side,this.room,3.6,238,.048)
+      this.pip(t+.218,side*.42,.028,2525,.084)
+    }
   }
   private resolve(t:number,win:boolean){
     this.radio(t,0,.78)
@@ -550,13 +641,11 @@ class Suit {
         this.tone(t+.143,D*4,D*4,.83,.061,.25)
         break
       case 'emerge':
-        this.radio(t,side,.52)
-        this.grit(t,413,.63,.33,side,this.room,2.5,1361,.12)
-        this.tone(t+.058,877,657,.24,.028,side,this.room,'triangle')
-        // A one-off low entrance when the interceptor first breaks cover.
-        this.tone(t,53,D/2,1.96,.428,0,this.hull,'sine',.19)
-        this.tone(t+.016,129,D*1.5,1.64,.19,-side,this.hull,'strings',.33)
-        this.tone(t+.075,84,D,1.48,.22,side,this.hull,'motor',.42)
+        // Receiver opens before line of sight. Only the tracked rover
+        // contributes the approaching motor, never a timed bass swell.
+        this.radio(t,side,.82)
+        this.grit(t+.019,2694,.129,.29,side,this.eventBus,2.1,918,.008)
+        this.tone(t+.092,977,713,.094,.026,side,this.eventBus,'triangle')
         break
       case 'bump':
         this.bump(t,a,side)
@@ -568,8 +657,8 @@ class Suit {
         break
       case 'fire':this.fire(t);break
       case 'incoming':this.pass(t,side);break
-      case 'stagger':this.hit(t,side,a>1,false);break
-      case 'hit':this.hit(t,side,a>1,true);break
+      case 'stagger':
+      case 'hit':this.hit(t,event);break
       case 'impact':{
         this.duck(t,.23)
         const level=a*(a>=1?1:this.airborne?.051:.57)
@@ -595,6 +684,8 @@ class Suit {
         break
       case 'near_miss':{
         const p=side<0?-.83:.83
+        this.duck(t,.23)
+        this.tone(t,83,42,.45,.37,p*.46,this.eventBus,'sine',.012)
         for(let i=0;i<4;i++){
           const at=t+i*.039,pan=i%2?-p:p
           this.tone(at,306-i*36,117,.163,.144-i*.02,pan,this.room,'motor')
