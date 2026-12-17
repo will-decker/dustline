@@ -108,6 +108,8 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
       window.score.length = 0
       window._audioOrigin = window.game.elapsed + window.game.outro
     }, { s: startS, r: route })
+    // Let the 250ms CSS title scrim transition finish before frame 0
+    await page.waitForTimeout(350)
   } else {
     await page.evaluate(() => { window._audioOrigin = 0 })
     // Launch directly from title with W key for authentic camera launch transition
@@ -237,6 +239,7 @@ try {
   // 3. Dedicated high-value stills at iconic stations
   await waitReady(`${base}?test&mode=chase`)
   await page.evaluate(() => { window.snap(685, 0); window.loop(4, 0, false) })
+  await page.waitForTimeout(350)
   await captureStill('04_chase_dish')
 
   await page.evaluate(() => { window.snap(755, 0); window.loop(4, 0, true) })
@@ -248,6 +251,7 @@ try {
   } else {
     await waitReady(`${base}?test&mode=quick`)
     await page.evaluate(() => { window.snap(226, 0) })
+    await page.waitForTimeout(350)
     await page.keyboard.press('v')
     await page.evaluate(() => window.loop(4, 0, true))
     await captureStill('06_cockpit_airborne')
@@ -259,6 +263,7 @@ try {
     window.snap(0, 0)
     for (let i = 0; i < 45; i++) window.loop(4, 0, i % 10 === 0)
   })
+  await page.waitForTimeout(350)
   await captureStill('07_duel_arena')
 
   // Build 2x3 contact sheet for instant visual inspection
