@@ -4,23 +4,68 @@ import { clamp, CRATER, GATE_HALF, GATE_X, GATES, POST_DISTANCE, DISH, RIM, GOAL
 import { GOAL_RADIUS } from '../simulation/arena'
 import { distantShadow,type SunAtlas } from './sun'
 import { hardware } from './models'
-import { localLighting,surfaceLights,surveyMap,surveySampling,transfer,type Landscape } from './terrain'
+import { apronLift,localLighting,surfaceLights,surveyMap,surveySampling,transfer,type Landscape } from './terrain'
 import type { Encounter } from '../simulation/encounter'
 
 const tmp=new T.Object3D()
 const swatch=new T.Color()
 const buriedRim=relics.slice(1+wrecks.length)
+
+// Fracture each of the six source blocks once. Both LODs index these same
+// vertices, so a chipped silhouette survives the switch to the scree mesh.
+// Leave the shared GLB untouched (the particle system also uses its chips).
+function fracturedBlock(source:T.BufferGeometry,kind:number){
+  const g=new T.BufferGeometry().setIndex(source.index)
+  const pos=source.getAttribute('position').clone()
+  const color=new T.BufferAttribute(new Uint8Array(pos.count*3),3,true)
+  const joints=new T.BufferAttribute(new Float32Array(pos.count*2),2)
+  const p=new T.Vector3(),rand=randomSequence(98417+kind*349)
+  const cut=point(.74+rand()*.6,.33+rand()*.47,.42+rand()*.31).normalize()
+  const split=point(.82,.25+rand()*.49,-.58+rand()*.37).normalize()
+  const bedding=point(-.38+rand()*.21,.9,.16+rand()*.33).normalize()
+  const crown=point(-.25+.35*rand(),1,.32*rand()).normalize()
+  const ao=source.getAttribute('_surface')
+  for(let i=0;i<pos.count;i++){
+    p.fromBufferAttribute(pos,i)
+    const ripple=Math.sin(p.x*11+p.y*7-p.z*5+kind)*Math.cos(p.z*13-p.x*4)
+    const a=p.dot(split)-.14+.047*ripple,b=p.dot(bedding)-.47+.052*ripple
+    joints.setXY(i,a,b)
+    const fissure=clamp(1-Math.abs(a)/.136),shelf=clamp(1-Math.abs(b)/.097)
+    if(kind<6){
+      // Plane off opposing corners with a rolled margin at each fresh
+      // edge. Adjacent duplicated vertices must get identical offsets.
+      const d=p.dot(cut),excess=Math.abs(d)-.92+.029*ripple
+      const bevel=excess>.062?excess:Math.max(0,excess+.062)**2/.248
+      p.addScaledVector(cut,-Math.sign(d)*bevel)
+      // The upper slab broke across the bedding plane. A recessed
+      // underside and a chipped, slanted crown leave a hard shadow line.
+      const step=smooth(-.048,.038,b)
+      const spall=clamp(1-Math.abs(a+.75*b-.32+.07*ripple)/.149)
+      p.multiplyScalar(.968+.058*step-.143*fissure-.138*shelf-.097*spall+.029*ripple)
+      p.y-=.081*smooth(-.05,.13,a)*smooth(-.4,.47,p.y)
+      p.y-=.86*Math.max(0,p.dot(crown)-.8+.055*ripple)
+      pos.setXYZ(i,p.x,p.y,p.z)
+    }
+    const face=kind<6?.41+.16*smooth(-.07,.18,b)+.045*ripple-.15*fissure-.106*shelf:.84
+    const value=face*(.57+.43*ao.getW(i))
+    color.setXYZ(i,value*.938,value*.967,value)
+  }
+  g.setAttribute('position',pos).setAttribute('color',color).setAttribute('joints',joints)
+  g.computeVertexNormals()
+  return g
+}
+
 function chips(m:Landscape,atlas:SunAtlas){
-  const mat=new T.MeshStandardMaterial({color:0x89898a,roughness:.96,metalness:.014})
+  const mat=new T.MeshStandardMaterial({color:0x89898a,roughness:.96,metalness:.014,vertexColors:true})
   mat.onBeforeCompile=s=>{
     Object.assign(s.uniforms,atlas.uniform,surfaceLights(atlas))
     s.uniforms.soil={value:m.powder}
     s.uniforms.clasts={value:m.gravel}
     s.uniforms.survey={value:surveyMap(m.course)}
-    const stone='varying vec3 cliff,globalPoint,groundN; varying vec2 footing;\n'
-    s.vertexShader=stone+surveySampling+'\n'+s.vertexShader.replace('#include <begin_vertex>',`
+    const stone='varying vec3 globalPoint,groundN; varying vec2 footing,fracture;\n'
+    s.vertexShader=stone+surveySampling+'\nattribute vec2 joints;\n'+s.vertexShader.replace('#include <begin_vertex>',`
     #include <begin_vertex>
-    cliff=position;
+    fracture=joints;
     globalPoint=(instanceMatrix*vec4(position,1.)).xyz;
     groundN=normalize(transformedNormal*mat3(viewMatrix));
     float radius=length(instanceMatrix[0].xyz);
@@ -38,24 +83,28 @@ function chips(m:Landscape,atlas:SunAtlas){
     vec2 strata=globalPoint.zy+vec2(.43,-.36)*globalPoint.x;
     float flake=texture2D(clasts,strata*vec2(.086,.29)).r;
     float split=texture2D(soil,strata*.052).r-.61;
-    float vein=abs(dot(cliff,vec3(.93,.35,-.58))+.07*(flake-.61)+.081*split-.13);
-    vein=min(vein,abs(dot(cliff,vec3(-.26,.91,.55))+.099*(h-.61)-.048*split+.34)*1.53);
-    float crack=(1.-smoothstep(.002,.033,vein))*smoothstep(.28,1.6,footing.y);
+    float vein=min(abs(fracture.x+.083*(flake-.61)+.068*split),
+                   abs(fracture.y+.12*(h-.61)-.052*split)*1.39);
+    float width=max(.003,fwidth(vein));
+    float crack=(1.-smoothstep(.006,.024+width,vein))*min(1.,.05/width)*smoothstep(.28,1.6,footing.y);
     // Dust fills the cuts on upward faces. The skirt uses actual surface
     // height so its dark seam runs uphill on an inclined contact patch.
-    float depth=footing.x+(.61-h)*min(.19,footing.y*.2);
+    float depth=footing.x+(.61-h+.61*split)*min(.41,footing.y*.38);
     float base=1.-smoothstep(.0,min(.21,footing.y*.37),depth);
     float skirt=1.-smoothstep(.01,min(.57,footing.y*.7)+.02,depth);
-    float dust=clamp(skirt*.67+smoothstep(.18,.87,rockN.y)*(.41+.8*(.7-h)+.4*crack),0.,1.);
-    float pitting=(.038*h+.016*flake+.016*fine+.035*split-.023*crack)*(1.-.49*dust);
-    float tone=clamp(.96+1.08*(h-.61)+.84*(fine-.61)+.73*(flake-.61)+.43*split-.43*crack,.27,1.58);
-    diffuseColor.rgb=mix(diffuseColor.rgb*vec3(.93,.955,.994)*tone,vec3(.177,.171,.162)*(.44+.97*fine),dust*.79);
-    diffuseColor.rgb*=1.-base*.59;
+    float dust=clamp(skirt*.49+smoothstep(.47,.9,rockN.y)*(.69+.81*(.7-h)+.12*crack),0.,1.);
+    float pitting=(.029*h+.013*flake+.006*fine+.032*split-.041*crack)*(1.-.56*dust);
+    float tone=clamp(.87+.92*(h-.61)+.53*(fine-.61)+.86*(flake-.61)+.61*split-.62*crack,.16,1.43);
+    diffuseColor.rgb=mix(diffuseColor.rgb*tone,vec3(.152,.153,.151)*(.44+.97*fine),dust*.79);
+    diffuseColor.rgb*=1.-base*.73;
+    `).replace('#include <roughnessmap_fragment>',`
+    #include <roughnessmap_fragment>
+    roughnessFactor=mix(clamp(.67+.33*split+.26*(h-.61),.54,.86),.97,dust);
     `).replace('#include <normal_fragment_maps>',`
     #include <normal_fragment_maps>
     vec3 dx=-dFdx(vViewPosition),dy=-dFdy(vViewPosition);
     vec3 facet=cross(dx,dy);
-    normal=normalize(mix(normal,facet*inversesqrt(max(1e-20,dot(facet,facet))),.33-.14*dust));
+    normal=normalize(mix(normal,facet*inversesqrt(max(1e-20,dot(facet,facet))),.66-.38*dust));
     vec3 ax=cross(dy,normal),ay=cross(normal,dx);
     float density=dot(dx,ax);
     vec3 grad=sign(density)*(dFdx(pitting)*ax+dFdy(pitting)*ay);
@@ -75,8 +124,9 @@ function chips(m:Landscape,atlas:SunAtlas){
   }
   return mat
 }
-function scree(scene:T.Scene,c:Course,glb:T.Group,material:T.MeshStandardMaterial) {
+function scree(scene:T.Scene,c:Course,glb:T.Group,blocks:T.BufferGeometry[],material:T.MeshStandardMaterial) {
   const rand=randomSequence(20907)
+  const survey=surveyMap(c)
   const batches=new Map<number,Boulder[]>()
   const rocks=[...c.boulders]
   // Angular fragments in loose fans. The traffic line stays nearly clear.
@@ -160,6 +210,30 @@ function scree(scene:T.Scene,c:Course,glb:T.Group,material:T.MeshStandardMateria
       rocks.push({x,s,r,angle:angle*.31+.58,sizeY:(j<5?.79+crush*.52:.57)+.41*ejecta(),kind:j<5?(i+j)%6:6+j%3})
     }
   }
+  // Spalls settle in pockets against the buried apron. Start each fan
+  // with a thick plate, then run smaller pieces out along its fracture.
+  // These use the same batches and short draw distance as loose scree.
+  for(const b of c.boulders){
+    if(b.spine||b.r<1.38||separation(b.x,b.s)>39)continue
+    const inward=Math.sign(line(b.s)-b.x)
+    for(let fan=0;fan<3;fan++){
+      const angle=Math.atan2(-1,inward*.48)+fan*2.12+.49*(talus()-.5)
+      const u=Math.cos(angle),v=Math.sin(angle)
+      for(let j=0;j<8;j++){
+        const along=b.r*(1+.28*talus()+.034*j),across=b.r*(talus()-.5)*(.62+.148*j)
+        const x=b.x+u*along-v*across,s=b.s+v*along+u*across
+        const r=Math.min(.77,b.r*(j===0?.214+.088*talus():.038+.152*talus()**2))
+        if(separation(x,s)<4.89+r||Math.hypot(x,s-CRATER)<96&&r>.26)continue
+        rocks.push({x,s,r,angle:angle+.89*talus(),sizeY:j===0?1.12:.58+talus()*.67,kind:6+(fan+j+1)%3})
+      }
+    }
+  }
+  const proxies=blocks.slice(0,6).map((geo,kind)=>{
+    const source=(glb.getObjectByName('Scree'+kind) as T.Mesh).geometry
+    const g=new T.BufferGeometry().setIndex(source.index)
+    for(const [name,attribute] of Object.entries(geo.attributes))g.setAttribute(name,attribute)
+    return g
+  })
   for(const b of rocks){
     const key=100000*b.kind+100*Math.floor((b.s+48)/48)+Math.floor(b.x/(b.kind>5?38:96))
     if(!batches.has(key))batches.set(key,[])
@@ -168,11 +242,12 @@ function scree(scene:T.Scene,c:Course,glb:T.Group,material:T.MeshStandardMateria
   const groups:{mesh:T.InstancedMesh,s:number,x:number,near:T.BufferGeometry,far?:T.BufferGeometry}[]=[]
   for(const list of batches.values()){
     const kind=list[0].kind
-    const geo=(glb.getObjectByName('Rock'+kind) as T.Mesh).geometry
+    const geo=blocks[kind]
     const mesh=new T.InstancedMesh(geo,material,list.length)
     for(let i=0;i<list.length;i++){
       const {x,s,r,angle,sizeY}=list[i]
-      tmp.position.set(x,c.h(x,s)+r*(sizeY*.113-.253),-s)
+      const lift=kind<6?0:apronLift(survey,x,s)
+      tmp.position.set(x,c.h(x,s)+lift+r*(sizeY*.113-.253),-s)
       tmp.scale.set(r,r*sizeY,r)
       tmp.rotation.set((rand()-.5)*.67,angle,(rand()-.5)*.47)
       tmp.updateMatrix()
@@ -181,9 +256,8 @@ function scree(scene:T.Scene,c:Course,glb:T.Group,material:T.MeshStandardMateria
       mesh.setColorAt(i,swatch.setRGB(l,l*.989,l*.982))
     }
     mesh.castShadow=mesh.receiveShadow=true;scene.add(mesh)
-    const proxy=kind<6?glb.getObjectByName('Scree'+kind) as T.Mesh:undefined
     const span=kind>5?38:96
-    groups.push({mesh,x:span*(Math.floor(list[0].x/span)+.5),s:Math.floor((list[0].s+48)/48)*48-24,near:geo,far:proxy?.geometry})
+    groups.push({mesh,x:span*(Math.floor(list[0].x/span)+.5),s:Math.floor((list[0].s+48)/48)*48-24,near:geo,far:proxies[kind]})
   }
   return groups
 }
@@ -193,9 +267,9 @@ class Fragments {
   private stones:T.InstancedMesh[]=[]
   private keys:number[]=new Array(25)
   private readonly perCell=15
-  constructor(scene:T.Scene,private c:Course,glb:T.Group,mat:T.MeshStandardMaterial){
+  constructor(scene:T.Scene,private c:Course,blocks:T.BufferGeometry[],mat:T.MeshStandardMaterial){
     for(const kind of [6,7,8]){
-      const mesh=new T.InstancedMesh((glb.getObjectByName('Rock'+kind) as T.Mesh).geometry,mat,25*this.perCell)
+      const mesh=new T.InstancedMesh(blocks[kind],mat,25*this.perCell)
       mesh.castShadow=mesh.receiveShadow=true
       mesh.frustumCulled=false;mesh.userData.mobile=true
       mesh.instanceMatrix.setUsage(T.DynamicDrawUsage)
@@ -218,11 +292,11 @@ class Fragments {
           else {x+=(rand()-.5)*.84;z+=(rand()-.5)*.72}
           const shoulder=smooth(1.3,4.3,separation(x,z))
           const r=plate?.059+.045*shoulder+rand()**2*(.078+.105*shoulder):.018+rand()**2*(.053+.031*shoulder)
-          tmp.position.set(x,this.c.h(x,z)-r*(plate?.15:.19),-z)
+          tmp.position.set(x,this.c.h(x,z)-r*(plate?.21:.26),-z)
           tmp.rotation.set(.58*(rand()-.5),rand()*6.283,.67*(rand()-.5))
           tmp.scale.set(r,r*(plate?.49+rand()*.29:.63+rand()*.54),r*(plate?.8:.95))
           tmp.updateMatrix()
-          const l=.48+.514*rand()
+          const l=.68+.29*rand()
           this.stones[group].setMatrixAt(k*this.perCell+a,tmp.matrix)
           this.stones[group].setColorAt(k*this.perCell+a,swatch.setRGB(l,l*.985,l*.976))
         }
@@ -234,9 +308,9 @@ class Fragments {
   }
 }
 
-// One instanced, depth-tested pass for lenses, projected light pools and
-// camera-facing shafts. All positions and half-widths are in world metres.
-const Profile={lens:0,pool:1,flood:2,guide:3,bar:4,laser:5,arc:6,spark:7} as const
+// Work lights have an emitter and a ground footprint. The space in between
+// stays empty. The line primitives are reserved for game signals and faults.
+const Profile={lens:0,pool:1,guide:2,bar:3,laser:4,arc:5,spark:6} as const
 const Circuit={work:0,alarm:1,fault:2,relay:3,gateA:4,gateB:5,cell:6} as const
 const ice=0x62ddff
 const up=(p:T.Vector3,h:number)=>p.clone().addScaledVector(T.Object3D.DEFAULT_UP,h)
@@ -265,20 +339,19 @@ class Signals {
   }
   flood(p:T.Vector3,q:T.Vector3,width:number,circuit:number=Circuit.work){
     const work=circuit===Circuit.work,col=work?0xb2deff:ice
-    this.add(Profile.lens,circuit,p,p,2.31,col,work?2.76:1.78)
-    this.add(Profile.flood,circuit,p,q,width,col,work?.214:.137)
+    this.add(Profile.lens,circuit,p,p,work?.91:1.19,col,work?1.64:1.78)
     this.add(Profile.pool,circuit,q,q,width,col,work?.204:.143)
   }
   fault(tip:T.Vector3,other:T.Vector3,delay:number){
     const flash=tip.clone().lerp(other,.5)
     this.faults.push(new T.Vector4(flash.x,flash.y,flash.z,delay))
-    this.add(Profile.lens,Circuit.fault,flash,flash,5.68,0x89c6ff,5.73,0,delay)
-    this.add(Profile.arc,Circuit.fault,tip,other,.46,0x99d8ff,15,0,delay)
+    this.add(Profile.lens,Circuit.fault,flash,flash,2.17,0x89c6ff,3.2,0,delay)
+    this.add(Profile.arc,Circuit.fault,tip,other,.31,0x99d8ff,9,0,delay)
     if(!delay)this.add(Profile.pool,Circuit.fault,flash,flash,7,0x61baff,.24)
     const random=randomSequence(4347+Math.round(delay*4096))
-    for(let i=0;i<25;i++){
+    for(let i=0;i<14;i++){
       const velocity=new T.Vector3((random()-.5)*10.2,random()*6.45-4.6,(random()-.38)*6.73)
-      this.add(Profile.spark,Circuit.fault,flash,velocity,.14,i%4?0xffad46:0xff7022,8.7,random(),delay)
+      this.add(Profile.spark,Circuit.fault,flash,velocity,.11,i%4?0xffad46:0xff7022,5.4,random(),delay)
     }
   }
   // Local light on the broken reflector, with the same phase as each arc.
@@ -313,7 +386,9 @@ class Signals {
             const float rings[10]=float[10](3.1,5.6,8.2,11.6,15.4,19.,22.3,25.8,29.59,34.);
             for(int j=0;j<10;j++)joint=min(joint,abs(r-rings[j]));
             float flange=1.-smoothstep(.036,.075+footprint*.58,joint);
-            outgoingLight*=1.-flange*min(.47,.117/footprint);
+            outgoingLight*=1.-flange*min(.34,.089/footprint);
+          }else if(finish.b*255.>5.5){
+            outgoingLight*=.47;
           }
           for(int i=0;i<2;i++){
             vec3 ray=mat3(viewMatrix)*(faults[i].xyz-cameraPosition)+vViewPosition;
@@ -324,7 +399,7 @@ class Signals {
               float facing=max(.0,dot(normal,ray)*inversesqrt(d2+.001));
               float spill=(1.-smoothstep(56.,169.,d2))*(.27+.73*facing)/(1.+.41*d2);
               outgoingLight*=1.-.51*(1.-smoothstep(1.,21.,d2));
-              outgoingLight+=vec3(.89,2.09,4.72)*light*spill;
+              outgoingLight+=vec3(.58,1.27,2.69)*light*spill;
             }
           }
           #include <opaque_fragment>`)
@@ -415,7 +490,8 @@ class Signals {
           if(current<=.0001){gl_Position=vec4(2.,2.,2.,1.);return;}
           vec3 world;
           if(kind==${Profile.lens}.){
-            width=max(width,range*.016);
+            float angle=circuit<=${Circuit.alarm}. ? .0062 : .016;
+            width=max(width,range*angle);
             world=p+vec3(across,2.*along-1.,0.)*mat3(viewMatrix)*width;
           }else if(kind==${Profile.pool}.){
             world=p+vec3(across,0.,(along-.5)*2.46)*width;
@@ -424,7 +500,6 @@ class Signals {
             vec3 axis=q-p;
             vec3 side=normalize(cross(axis,cameraPosition-p)+vec3(.000001));
             world=mix(p,q,along);
-            if(kind==${Profile.flood}.)width*=.093+.907*along;
             if(kind==${Profile.bar}.)current*=.62+.38*cos(9.14*time+phase*6.2832);
             if(kind==${Profile.arc}.){
               float noise=fract(sin(dot(vec2(along,floor(time*31.)),vec2(87.17,2.767)))*347.14);
@@ -444,23 +519,21 @@ class Signals {
         varying vec3 intensity;
         varying vec4 shape;
         void main(){
-          float x=shape.x,y=shape.y,kind=shape.z,t=shape.w;
+          float x=shape.x,y=shape.y,kind=floor(shape.z+.5),t=shape.w;
           float r2=x*x+(2.*y-1.)*(2.*y-1.);
           float halo=exp2(-6.*x*x);
           float core=exp2(-332.*x*x);
           float value;
-          if(kind<.5){
+          if(kind==${Profile.lens}.){
             value=exp2(-198.*r2)+.197*exp2(-24.*r2)+.046*exp2(-5.*r2);
-          }else if(kind<1.5){
+          }else if(kind==${Profile.pool}.){
             value=exp2(-3.84*r2)*(1.-smoothstep(.44,1.,r2));
-          }else if(kind<2.5){
-            value=exp2(-3.6*x*x)*(1.-smoothstep(.27,1.,abs(x)))*(.25+.75*exp(-3.1*y))*(1.-smoothstep(.66,1.,y));
-          }else if(kind<3.5){
+          }else if(kind==${Profile.guide}.){
             float pulse=fract(1.76*y-.76*t);
             value=(core*(.52+.48*exp2(-37.*pulse*pulse))+.073*halo)*(1.-smoothstep(.22,1.,y));
-          }else if(kind<4.5){
+          }else if(kind==${Profile.bar}.){
             value=exp2(-24.*x*x)+.13*halo;
-          }else if(kind<5.5){
+          }else if(kind==${Profile.laser}.){
             value=(core+.14*exp2(-38.*x*x)+.021*halo)*(.94+.06*sin(1111.*y-9.*t));
           }else{
             value=core+.26*halo;
@@ -526,7 +599,43 @@ function reflectorSkin(source:T.BufferGeometry){
     for(let j=first;j<rings.length-1;j++)plate(k,j)
   }
   for(const [k,j] of [[2,5],[3,4],[11,7],[17,7],[26,5],[27,5],[12,2],[28,8],[36,7]])plate(k,j)
-  return mergeGeometries(pieces)
+  // Tone the assembly once in its rest pose. The glazed tiles keep a
+  // common ivory value, while oxidised trusses read through the breach
+  // and across the face without white glints on every thin feed leg.
+  const g=mergeGeometries(pieces)
+  const pos=g.getAttribute('position'),finish=g.getAttribute('_surface'),color=g.getAttribute('color')
+  const p=new T.Vector3()
+  for(let i=0;i<pos.count;i++){
+    const tag=Math.round(finish.getZ(i)*255)
+    p.fromBufferAttribute(pos,i);p.y-=14
+    const axial=p.dot(dishNormal),radius2=p.lengthSq()-axial*axial
+    const height=axial-.0077*radius2
+    // The failed carriage has slid down the four feed legs. Compress
+    // just the exposed stays along the optical axis. Keep the focus
+    // housing rigid, and the rim, cable anchors and buried feet fixed.
+    if(axial>5.8&&height>1.2){
+      const travel=radius2<16&&axial>26?1:clamp((axial-5.8)/23.73)
+      p.addScaledVector(dishNormal,-5.5*travel)
+      pos.setXYZ(i,p.x,p.y+14,p.z)
+    }
+    if(tag===5){
+      const tile=.59*color.getX(i)+.26
+      color.setXYZ(i,tile,tile*.977,tile*.93)
+      finish.setY(i,Math.max(.56,finish.getY(i)))
+    }else if(tag===0){
+      // Feed legs are long, unsegmented tubes with one end on a petal
+      // and the other inside the hub. Tint both ends of the white stock.
+      const leg=Math.round(finish.getX(i)*255)===71&&
+        (axial>25||radius2>26.6**2&&radius2<27.4**2&&Math.abs(height)<.3)
+      const web=height<-.08||height>.32
+      const foil=finish.getX(i)>.73&&color.getX(i)>color.getZ(i)*2
+      if(!leg&&(!web||radius2<16||foil))continue
+      const tone=leg?.27:height>.32?.32:.48
+      color.setXYZ(i,tone*color.getX(i),tone*color.getY(i),tone*color.getZ(i))
+      finish.setY(i,Math.max(.69,finish.getY(i)))
+    }
+  }
+  return g
 }
 
 // Reuse the marked HADLEY sign, its switchgear and the surviving bays.
@@ -574,7 +683,7 @@ class Harness {
     const rim=(k:number,r:number,h:number)=>petal(k,r,h).applyMatrix4(dish.matrix)
     for(const k of [0,5,10,15,20,25,35]){
       const p=rim(k,34,1.07)
-      lights.add(Profile.lens,Circuit.alarm,p,p,5.42,k%10?0xff7018:0xff2811,4.2,k*.029)
+      lights.add(Profile.lens,Circuit.alarm,p,p,1.38,k%10?0xff782a:0xff431a,1.73,k*.029)
     }
     for(const [k,r,length,reach] of [[20,34,13.4,1.25],[22,25.8,9.4,-2.57],[24,22.3,7.9,2.8]]){
       const p=rim(k,r,-.34)
@@ -742,6 +851,49 @@ function verge(s:number,side:number,setback:number,halfDepth=3){
   return side*(limit+setback)
 }
 
+// A waist-high cable drum on two skids. Use the bank's existing steel
+// and feed-line batches, including the lead running up to the disconnect.
+function serviceReel(w:Works,c:Course,x:number,s:number,socket:T.Vector3){
+  const q=turn(0,-.81)
+  const base=point(x,c.h(x,s),-s)
+  const at=(a:number,h:number,b:number)=>point(a,h,b).applyQuaternion(q).add(base)
+  // Levelling feet keep both skids clear on the sloping collector bank.
+  for(const a of [-.51,.51])for(const z of [-.43,.43]){
+    const p=at(a,0,z)
+    base.y=Math.max(base.y,c.h(p.x,-p.z))
+  }
+  base.y+=.1
+  w.beam(at(0,.61,-.34),at(0,.61,.34),.39,seal,true)
+  for(const side of [-1,1]){
+    const z=side*.36
+    w.beam(at(0,.61,z-.037),at(0,.61,z+.037),.544,steel,true)
+    w.beam(at(0,.61,z),at(0,.61,z*1.28),.162,amber,true)
+    w.box(at(0,-.048,z*1.2),1.3,.23,.19,oxide,q)
+    for(const a of [-.51,.51]){
+      const p=at(a,.04,z*1.2)
+      w.beam(p,at(0,.61,z*1.2),.083,titanium)
+      w.beam(p,point(p.x,c.h(p.x,-p.z)-.09,p.z),.085,steel,true)
+    }
+  }
+  w.cable(at(.34,.54,.08),socket,.47,.042)
+}
+
+function surveyTripod(w:Works,c:Course,x:number,s:number,side:number,scale=1){
+  const p=point(x,c.h(x,s),-s)
+  const head=up(p,2.08*scale)
+  for(let j=0;j<3;j++){
+    const a=j*2.094+.31,u=x+1.24*scale*Math.cos(a),v=s+1.24*scale*Math.sin(a)
+    const foot=point(u,c.h(u,v)-.13,-v)
+    w.beam(foot,head,.076*scale,amber,true)
+    w.beam(foot,foot.clone().lerp(head,.42),.104*scale,steel,true)
+  }
+  const q=turn(0,-side*.41)
+  const body=up(p,2.22*scale)
+  w.box(body,.91*scale,.53*scale,.62*scale,paint,q)
+  w.beam(body,up(body,1.4*scale),.038*scale,oxide,true)
+  w.box(body.clone().add(point(-.11,.01,.314).applyQuaternion(q).multiplyScalar(scale)),.336*scale,.29*scale,.28*scale,seal,q)
+}
+
 // One tracker farm climbs the east bank. The near leaf has torn off
 // its lower cell pack, the next drive has slumped against its stops.
 function collectors(w:Works,c:Course){
@@ -767,6 +919,11 @@ function collectors(w:Works,c:Course){
     }
     const socket=point(x,foot+2.09,-s+.69)
     w.cable(socket,point(x+1.18,foot+.62,-s+1.65),.68,.073)
+    if(damage){
+      const isolator=point(x-1.76,foot+.74,-s+.82)
+      w.box(isolator,.23,.63,.45,amber)
+      serviceReel(w,c,x-(damage<0?6.86:4.16),s-(damage<0?5.33:3.8),isolator)
+    }
     const bus=point(x-1.12,h-2.17,-s)
     w.box(bus,1.37,.98,1.28,oxide)
     w.box(up(bus,.39),1.46,.096,1.39,titanium)
@@ -856,6 +1013,30 @@ function bridge(w:Works,c:Course,signals:Signals){
   }
   w.box(at(pier,c.h(pier,s)-.74),14.1,6.76,9.77,oxide)
   w.box(at(pier,c.h(pier,s)+2.16),14.42,.72,10.14,titanium)
+  // Access to the hoist drive on the inboard face of the plinth. Keep
+  // a low silhouette below the stays and outside the pursuit route.
+  const hatch=(dx:number,h:number,z:number)=>at(pier-7.08+dx,c.h(pier,s)+h,z)
+  w.box(hatch(0,.73,1.4),.16,2.31,1.71,seal)
+  w.box(hatch(-.09,.73,1.4),.09,2.09,1.53,steel)
+  w.box(hatch(-.17,.66,1.86),.14,.37,.09,titanium)
+  w.box(hatch(-.51,-.43,1.4),1.22,.15,2.66,titanium)
+  for(const z of [.36,2.44]){
+    w.beam(hatch(-.34,-.36,z),hatch(-.34,1.48,z),.059,amber,true)
+    w.beam(hatch(-.34,1.48,z),hatch(0,1.48,z),.059,amber,true)
+    w.beam(hatch(-1.04,-.46,z),hatch(0,-1.19,z),.12,steel)
+    w.beam(hatch(-1.03,-.36,z),hatch(-1.03,.7,z),.046,steel,true)
+    w.beam(hatch(-1.03,.7,z),hatch(-.34,.7,z),.046,amber,true)
+  }
+  const sill=hatch(-1.14,0,1.4),bottom=c.h(sill.x,-sill.z)-sill.y
+  for(const z of [1.01,1.79]){
+    const stile=hatch(-1.14,.45,z)
+    w.beam(stile,point(stile.x,c.h(stile.x,-stile.z)-.12,stile.z),.054,titanium,true)
+  }
+  for(let h=-.54;h>bottom;h-=.32){
+    w.beam(hatch(-1.14,h,1.01),hatch(-1.14,h,1.79),.046,steel,true)
+  }
+  serviceReel(w,c,pier-9.17,s-3.88,hatch(-.12,.94,3.24))
+  surveyTripod(w,c,verge(s-9,1,7.9),s-9,1,.66)
   w.box(at(tip,top),3.04,2.16,depth*2+1.68,oxide)
   w.box(at(tip,top+.63),3.29,.74,depth*2+1.88,amber)
   w.box(at(tip,top-3.69),2.11,.73,depth*2,steel)
@@ -888,17 +1069,19 @@ function bridge(w:Works,c:Course,signals:Signals){
     w.beam(at(end+u,deck+4.46),at(end+u,deck+7.79),.37,oxide,true)
     for(let j=0;j<5;j++)w.box(at(end+u,deck+5.61+j*.39),1.24,.16,1.24,steel)
   }
-  for(const {lens,aim,width} of lights){
+  for(const {lens,aim} of lights){
     const dir=aim.clone().sub(lens).normalize()
     const q=new T.Quaternion().setFromUnitVectors(point(0,0,1),dir)
     const back=lens.clone().addScaledVector(dir,-.37)
     w.beam(up(lens,1.36),back,.28,steel)
     w.box(back,1.69,.83,.59,seal,q)
     w.box(lens,1.42,.55,.11,paint,q)
-    // The flare and faint shaft use the signal batch. The actual pool
-    // is evaluated once, against the normal of each receiving surface.
-    signals.add(Profile.lens,Circuit.work,lens,lens,3.26,0xe5f3ff,5.7)
-    signals.add(Profile.flood,Circuit.work,lens,aim,width,0xd0e6ff,.031)
+    // Recess the emitters just above the lower lip of the glass. The
+    // surface shader evaluates the full throw on regolith and basalt.
+    for(const dx of [-.46,0,.46]){
+      const p=point(dx,-.13,.074).applyQuaternion(q).add(lens)
+      signals.add(Profile.lens,Circuit.work,p,p,.72,0xe5f3ff,2.31)
+    }
   }
   w.batch(s,840)
 }
@@ -1030,15 +1213,7 @@ function infrastructure(scene:T.Scene,m:Landscape,atlas:SunAtlas,signals:Signals
       w.box(p.clone().add(point(-1.04,1.52,.86)),.44,1.42,.069,amber)
       for(let j=0;j<5;j++)w.box(p.clone().add(point(.36,1.19+.167*j,.89)),1.47,.072,.17,seal)
     }else if(kind===1){
-      for(let j=0;j<3;j++){
-        const a=j*2.094+.31,u=x+1.24*Math.cos(a),v=s+1.24*Math.sin(a)
-        const foot=point(u,c.h(u,v)-.13,-v)
-        w.beam(foot,up(p,2.08),.076,amber,true)
-        w.beam(foot,foot.clone().lerp(up(p,2.08),.42),.104,steel,true)
-      }
-      w.box(up(p,2.22),.91,.53,.62,paint,turn(0,-side*.41))
-      w.beam(up(p,2.27),up(p,3.62),.038,oxide,true)
-      w.box(p.clone().add(point(-.11,2.23,.314)),.336,.29,.28,seal)
+      surveyTripod(w,c,x,s,side)
     }else{
       const end=point(x+1.76*side,c.h(x+1.76*side,s+5),-s-5)
       for(const anchor of [p,end]){
@@ -1078,8 +1253,9 @@ export class SetDressing {
   constructor(scene:T.Scene,m:Landscape,glb:T.Group,glow:T.Texture,atlas:SunAtlas,deep:T.Group){
     const c=this.course=m.course
     const basalt=chips(m,atlas)
-    this.groups=scree(scene,c,glb,basalt)
-    this.fragments=new Fragments(scene,c,glb,basalt)
+    const blocks=Array.from({length:9},(_,i)=>fracturedBlock((glb.getObjectByName('Rock'+i) as T.Mesh).geometry,i))
+    this.groups=scree(scene,c,glb,blocks,basalt)
+    this.fragments=new Fragments(scene,c,blocks,basalt)
     const kitMaterial=()=>hardware(m.powder,false,undefined,this.power,undefined,atlas,this.boom)
     const mat=kitMaterial()
     const place=(name:string,x:number,s:number,angle=0,scale=1,offsetY=0)=>{
