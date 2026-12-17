@@ -99,8 +99,14 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
   }
 
   if (startS > 0) {
-    await page.evaluate(({ s, r }) => window.snap(s, r), { s: startS, r: route })
+    await page.evaluate(({ s, r }) => {
+      window.snap(s, r)
+      // Reset recorded audio score right at snap point so mid-course clips have 100% synced audio
+      window.score.length = 0
+      window._audioOrigin = window.game.elapsed + window.game.outro
+    }, { s: startS, r: route })
   } else {
+    await page.evaluate(() => { window._audioOrigin = 0 })
     // Launch directly from title with W key for authentic camera launch transition
     await page.keyboard.down('w')
   }
@@ -155,10 +161,18 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
   const [ffCode] = await ffDone
   check.equal(ffCode, 0, `ffmpeg video encode failed for ${clipName}`)
 
-  // Mix matching Web Audio track via OfflineAudioContext
+  // Mix matching Web Audio track via OfflineAudioContext (rebasing timestamps for mid-course snaps!)
   const driveSec = Math.max(0.5, recordedDrivingFrames / fps)
   try {
-    const b64 = await page.evaluate((d) => window.mixAudio(d), driveSec)
+    const b64 = await page.evaluate((d) => {
+      const origin = window._audioOrigin || 0
+      if (origin > 0 && Array.isArray(window.score)) {
+        for (const ev of window.score) {
+          if (typeof ev.t === 'number') ev.t = Math.max(0, ev.t - origin)
+        }
+      }
+      return window.mixAudio(d)
+    }, driveSec)
     const audioBuf = Buffer.concat([
       Buffer.alloc(Math.round((introFrames / fps) * 48000) * 4),
       Buffer.from(b64, 'base64'),
