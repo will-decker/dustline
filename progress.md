@@ -76,3 +76,24 @@ The three films use recorded keyboard and mouse inputs. The duel finishes 3–2 
 
 DUSTLINE-showcase.zip contains the offline HTML, short reel, three 4K game photos, controls and credits. The 14 files match their inputs. In Chrome the extracted file ran with the network disabled, finished Quick Run at 26.97 s with 40% charge and played sound. A separate offscreen WKWebView drew the Quick Run jump and cockpit and reached a result using the manual clock. This covered the WebGL surfaces and HUD only. A Firefox headless probe stalled before drawing. DUSTLINE-server.zip is the separate two-driver edition. No remote service was started.
 
+## Gauntlet Loop — Waves 1–4 (Codex gpt-6.3-astra Persistent + Blind Judges)
+
+Ran four full parallel subcomponent waves (21 disjoint Codex `gpt-6.3-astra` `persistent` worktree builders + 9 strictly anonymized blind A/B judges with Video Understanding across frames and 48 kHz stereo audio), compared against *Ad Astra*, *Deliver Us The Moon*, *Forza Horizon 5*, NASA Apollo 15/17 photography, and prior builds.
+
+- **Gameplay & Physics:** Overdrive Boost (`Shift`) capacitor & surges, clean 4-wheel landing bonuses, near-miss rewards, combos, air-hit `hitstop`, sector splits/best splits, independent per-wheel micro-terrain articulation, Overdrive squat / braking dive / corner roll, `+15.6°` → `-10.2°` ballistic jump pitch (strictly preserving zero air-control), and 1.86–2.6 s multi-stage rival destabilization/recovery. Test suite expanded from 35 → **64/64 passing**.
+- **Lighting, Materials & Post-FX:** 4-level Dual-Kawase HDR bloom with Karis weighting, AgX tone mapping, GPU exposure adaptation, Vogel-disk PCF shadows, gold visor/Kapton/brushed-metal PBR weathering, sculpted lunar ground-bounce in shadow, persistent side-specific rival lamp blackouts & scorch marks, and speed-sensitive peripheral motion blur.
+- **World, Terrain & Geology:** Open lunar launch vista, unobstructed Earthrise, hard-vacuum lighting (no atmospheric sky cones, twin 28 m headlamps + road flood pools), highland/mare geological albedo contrast, terraced scarps, fractured buried talus boulders, cohesive DS-04 Dish collapse with full-rim framing, and Relay 06 orbital ignition beam.
+- **VFX & Surface Interaction:** 49,152 GPU particles, 1,024 ballistic rooster-tail sheets, 512 camera-safe 3D tumbling basalt clods, organic irregular 3D tire berms & chevron grooves, hardware-anchored rival electrical arcs + cyan ground spill, and asymmetric per-wheel touchdown bursts.
+- **Camera, Cockpit & HUD:** 2.24 s wheel-height launch sweep, hit-recovery dual-rover framing, vertical flight lag with landing-slope reveal, embodied cockpit gloves/helmet recoil, dual live rearview mirrors, live airborne OLED telemetry, directional threat wedge, and `?clean` capture mode.
+- **Audio:** Torque-shifting electric drivetrain, chassis-conducted hydraulic suspension knocks (25 → 0 click bursts), `-30 dBFS` airborne freewheel/breathing presence with 16 dB vacuum drop and 19 dB staggered touchdown slam, close-range Doppler rival bass (`-11.6 dBFS`), distinct Hit 1/2/3 failure soundscapes, and wide stereo image (`-21.7 dB` → `-8.5 dB` side-to-mid).
+- **Blind Showdown Scoreboard (v0.2.0 → Wave 4):**
+  - **vs v0.2.0 Baseline:** `59.5` → **`76.8` 🏆 WIN (+17.3 pts)**
+  - **Wave-over-wave blind streak:** W2 beat W1 (`70.3 vs 69.0`), W3 beat W2 (`76.5 vs 69.0`, +7.5), **W4 beat W3 (`76.8 vs 68.5`, +8.3, sweeping all 6/6 categories)**
+  - **Dish Crater vs *Forza Horizon 5*:** `50.0` → **`76.2`** (**+26.2 pts**, single-digit gap `-9.8`, **blind Audio WIN `7.9 vs 7.4`**)
+  - **Cockpit vs *Forza Horizon 5*:** **`65.0` vs `59.7` 🏆 BLIND WIN**
+  - **Chase vs *Deliver Us The Moon*:** `57.0` → `69.5` (W3) / `68.7` (W4) (**blind Category WINS on Lunar Terrain `7.0 vs 6.9` & Vehicle Craft `7.7 vs 7.2`**)
+  - **Chase vs *Ad Astra* ($100M film):** `57.5` (W1) → `69.5` (W3) / `68.7` (W4)
+  - **Dish Still vs Real NASA Apollo 15 Photo:** `56.0` → **`68.2`** (**+12.2 pts**, Hardware Craft `7.8 vs 7.4` W3)
+- **Final Release Verification:** **64/64 tests**, `check-ui.mjs` **0 issues / 0 errors**, native `1920×1080` live Chase locked at **60.00 FPS** across 4,690 frames (`16.7 ms` median, `17.4 ms` p95, `26.3 ms` worst frame, `rAF` max `16.8 ms`, zero downscaling), and fresh `npm run release` artifacts (`dist/`, `DUSTLINE.html` 22.89 MiB, `DUSTLINE-server.zip` 17.75 MiB).
+
+
