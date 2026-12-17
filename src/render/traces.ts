@@ -1,6 +1,6 @@
 import * as T from 'three'
-import { Fragments } from './fragments'
-import { clamp, type Course, GRAVITY, STEP, randomSequence, smooth } from '../simulation/course'
+import { Fragments, pilotClearance } from './fragments'
+import { clamp, type Course, GRAVITY, STEP, mix, randomSequence, smooth } from '../simulation/course'
 import { RADIUS, RIDE, type Buggy } from '../simulation/buggy'
 import type { Encounter, Signal } from '../simulation/encounter'
 import { distantShadow, SUN, type SunAtlas } from './sun'
@@ -47,6 +47,8 @@ const reflectedLight=`
 
 const dir=new T.Vector3(),tmp=new T.Vector3(),end=new T.Vector3()
 const axle=new T.Vector3(),back=new T.Vector3(),patch=new T.Vector3()
+const worldUp=new T.Vector3(0,1,0)
+const slope=new T.Vector3(),carry=new T.Vector3(),wheelAxis=new T.Vector3(),rollingAxis=new T.Vector3()
 const TAU=Math.PI*2, CLEATS=38, STRIPS=680
 
 // Track strips and grains are circular buffers. Publish at most two contiguous
@@ -63,17 +65,44 @@ function upload(a:T.BufferAttribute,head:number,written:number){
 // Cross sections run from untouched ground over each displaced shoulder to
 // the tyre bed. Keep the original terrain under the bed, so no holes open in
 // the collision mesh. Only the positive part of the profile moves vertices.
-const section=[-1,-.78,-.56,0,.56,.78,1]
+const section=[-1.1,-.94,-.78,-.56,0,.56,.78,.94,1.1]
 const ROW=section.length, VERTICES=2*ROW, INDICES=(ROW-1)*6
 const stripIndices=new T.BufferAttribute(new Uint16Array(STRIPS*INDICES),1)
 for(let i=0;i<STRIPS;i++)for(let j=0;j<ROW-1;j++){
   const a=i*VERTICES+j,b=a+ROW
   stripIndices.set([a,b,a+1,b,b+1,a+1],i*INDICES+j*6)
 }
+
+// Sample both shoulders independently, in metres. The front and rear tyres
+// encounter the same pocket of loose soil, even after reversing over it.
+function grain(x:number,z:number){
+  let h=Math.imul(x,0x1f1f1f1f)^Math.imul(z,0x54a76547)
+  h=Math.imul(h^(h>>>16),0x7feb352d)
+  return (h^(h>>>15))/2147483648
+}
+function pocket(x:number,z:number){
+  const i=Math.floor(x),j=Math.floor(z),a=smooth(0,1,x-i),b=smooth(0,1,z-j)
+  return mix(mix(grain(i,j),grain(i+1,j),a),mix(grain(i,j+1),grain(i+1,j+1),a),b)
+}
+function lateralSlip(car:Buggy,j:number){
+  const c=car.corners[j]
+  return car.drift-car.yaw*c.z-car.speed*c.angle
+}
+
+// Match the suspension solver's 9 cm height samples. Build a tangent frame
+// at the contact patch so a banked wheel throws dust along its own slope.
+function wheelFrame(car:Buggy,j:number){
+  const c=car.corners[j],{x,z}=c.center,course=car.course
+  slope.set(course.h(x-.09,-z)-course.h(x+.09,-z),.18,course.h(x,-z+.09)-course.h(x,-z-.09)).normalize()
+  wheelAxis.set(Math.cos(c.angle),0,Math.sin(c.angle)).applyQuaternion(car.q).projectOnPlane(slope).normalize()
+  rollingAxis.crossVectors(wheelAxis,slope)
+  carry.copy(car.vel).projectOnPlane(slope)
+}
+
 class Track {
   private points=new T.BufferAttribute(new Float32Array(STRIPS*VERTICES*3),3).setUsage(T.DynamicDrawUsage)
   private uv=new T.BufferAttribute(new Float32Array(STRIPS*VERTICES*2),2).setUsage(T.DynamicDrawUsage)
-  private profile=new T.BufferAttribute(new Float32Array(STRIPS*VERTICES*3),3).setUsage(T.DynamicDrawUsage)
+  private profile=new T.BufferAttribute(new Float32Array(STRIPS*VERTICES*4),4).setUsage(T.DynamicDrawUsage)
   private geo=new T.BufferGeometry()
   private index=0
   private written=0
@@ -96,21 +125,23 @@ class Track {
       vertexShader:`
         ${surveySampling}
         uniform sampler2D map;
-        attribute vec3 profile;
+        attribute vec4 profile;
         varying vec3 ground,contact;
         varying vec2 tread;
-        varying float lip,soil,breakup;
+        varying float lip,soil,breakup,slump;
         void main(){
-          ground=position;tread=uv;contact=profile;
+          ground=position;tread=uv;contact=profile.xyz;
           vec2 xs=vec2(ground.x,-ground.z);
           float stone=textureLod(survey,surveyUV(xs),0.).b;
           float bed=textureLod(map,xs*.032,3.).r;
           breakup=clamp((textureLod(map,xs*.017,3.6).r-.598)*4.8,-1.,1.);
-          soil=(1.-smoothstep(.08,.77,stone))*smoothstep(.27,.55,bed);
+          soil=(1.-smoothstep(.04,.68,stone))*smoothstep(.31,.55,bed);
+          slump=smoothstep(.24,.78,profile.w-.31*breakup+.73*(.6-bed));
           float push=1.+.62*profile.z*uv.x;
-          lip=soil*push*(.004+.026*profile.x+.016*profile.y)*clamp(1.+4.9*(bed-.6)+.43*breakup,.12,1.68);
+          lip=min(.074,soil*push*(.004+.032*profile.x+.018*profile.y)*(1.-.78*slump)
+            *clamp(1.+4.9*(bed-.6)+.43*breakup,.12,1.62));
           vec3 p=ground;
-          p.y+=lip*(1.-smoothstep(.02,.22,abs(abs(uv.x)-.78)));
+          p.y+=lip*(1.-smoothstep(.02,.24+.08*slump,abs(abs(uv.x)-.78)));
           gl_Position=projectionMatrix*viewMatrix*vec4(p,1.);
         }
       `,
@@ -121,29 +152,35 @@ class Track {
         uniform vec4 pulse;
         varying vec3 ground,contact;
         varying vec2 tread;
-        varying float lip,soil,breakup;
+        varying float lip,soil,breakup,slump;
         void main(){
           vec2 xs=vec2(ground.x,-ground.z);
           float coarse=texture2D(map,xs*.044,1.2).r;
           float grit=texture2D(map,xs*.236).r-.61;
-          float crumbled=soil*smoothstep(.17,.53,coarse)*(.89+.11*breakup);
+          // Sample the same pebble field as the terrain. A hard inclusion
+          // splits a chevron and the displaced bank slumps back into the rut.
+          vec2 f=xs+.122*sin(xs.yx*.48)+.135*sin(xs*.24+.23*xs.yx);
+          float blend=.5+.35*sin(xs.x*.53+xs.y*.16)+.15*sin(xs.y*.46);
+          float pebbles=mix(texture2D(map,f/13.3).r,texture2D(map,f/8.9+.22).r,blend);
+          float skip=1.-smoothstep(.26,.52,pebbles);
+          float crumbled=soil*smoothstep(.24,.54,coarse)*(.93+.07*breakup)*(1.-.94*skip);
           float load=contact.x,skid=contact.y;
-          float edge=abs(tread.x)+.27*(coarse-.61)+.15*grit+.103*breakup;
-          float mask=1.-smoothstep(.84,1.,edge);
-          float bed=1.-smoothstep(.49,.767,edge);
-          float ridge=(edge-.78)/(.115+.035*skid+.026*breakup);
+          float edge=abs(tread.x)+.35*(coarse-.61)+.18*grit+.091*breakup+.063*slump;
+          float mask=1.-smoothstep(.84,1.075,edge);
+          float bed=1.-smoothstep(.49-.086*slump,.767,edge);
+          float ridge=(edge-.78)/(.112+.038*skid+.026*breakup+.067*slump);
           float bank=exp(-ridge*ridge);
           // 38 herringbone shoes on a .54 m wheel, swept 0.36 radians.
           // Filter the cleats before taking their gradient. Under shear the
           // impression broadens into a scrape on the loaded shoulder.
           float phase=tread.y+abs(tread.x)*1.09+tread.x*contact.z*.57;
           float aa=fwidth(phase);
-          float resolve=(1.-smoothstep(.18,.72,aa))*(1.-.89*skid);
-          float wave=6.283185*(phase+grit*(.059+.14*skid)+.061*breakup);
-          float tooth=.48*clamp(1.36*cos(wave),-1.,1.);
+          float resolve=(1.-smoothstep(.18,.72,aa))*(1.-.89*skid)*(1.-.77*slump);
+          float wave=6.283185*(phase+grit*(.093+.14*skid)+.082*breakup+.11*(coarse-.6));
+          float tooth=.48*clamp(1.36*cos(wave)+.38*(pebbles-.6),-1.,1.);
           float cut=.52+tooth*resolve;
-          float trench=(.005+.018*load+.008*skid)*crumbled;
-          float lug=(.005+.011*load)*crumbled*bed;
+          float trench=(.004+.022*load+.011*skid)*crumbled*(1.-.54*slump);
+          float lug=(.004+.014*load)*crumbled*bed*clamp(.99+1.67*(pebbles-.6),.24,1.26);
           float base=bank*lip-bed*trench-lug*.52+grit*(.00083+.0036*bank);
           float relief=base-lug*tooth*resolve;
           // Transform the height differential into the local tangent plane
@@ -170,14 +207,14 @@ class Track {
           float detail=clamp(.98+1.54*grit+1.05*(coarse-.61),.27,1.43);
           // The sky side of a raised lip remains lighter than the compacted
           // trough even with the direct sun blocked. Retain the cleat relief.
-          float fill=(1.-lit)*(.38+bank*(.67+.69*load)+.48*incidence);
+          float fill=(1.-lit)*(.41+bank*(1.22+.86*load)+.74*incidence);
           vec3 bounce=vec3(.008,.010,.013)*(1.+fill)*(1.-bed*(.24+.37*cut));
           vec3 key=vec3(.79,.765,.71)*incidence*lit*occlusion;
           vec3 source=pulse.xyz-ground;
           float range2=dot(source,source);
           float facing=max(0.,dot(bermNormal,source)*inversesqrt(.001+range2));
           key+=vec3(.19,.63,1.)*pulse.w*(.25+facing)*(1.-.46*bed*cut)/(1.+range2);
-          float alpha=mask*crumbled*clamp(.19+.82*load+.24*bank+.14*skid,.0,.96);
+          float alpha=mask*crumbled*clamp(.2+.86*load+.23*bank+.14*skid-.13*slump,.0,.96);
           gl_FragColor=vec4((bounce+key)*detail,alpha);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
@@ -193,11 +230,20 @@ class Track {
     this.geo.setDrawRange(0,0)
   }
   private row(i:number,center:T.Vector3,side:T.Vector3,phase:number,profile:T.Vector3){
+    let spread=0,collapse=0,sign=0
     for(const u of section){
-      const x=center.x+side.x*u,z=center.z+side.z*u
+      if(u&&sign!==Math.sign(u)){
+        sign=Math.sign(u)
+        const a=center.x+.78*sign*side.x,b=center.z+.78*sign*side.z
+        const soft=pocket(a*2.43,b*2.43),clot=pocket(a*8.1+11,b*8.1-13)
+        collapse=soft*.81-clot*.43
+        spread=sign*(.137*soft+.113*clot)+profile.z*.083
+      }
+      const offset=u+spread*smooth(.12,.91,Math.abs(u))
+      const x=center.x+side.x*offset,z=center.z+side.z*offset
       this.points.setXYZ(i,x,this.course.h(x,-z)+.005,z)
       this.uv.setXY(i,u,phase)
-      this.profile.setXYZ(i++,profile.x,profile.y,profile.z)
+      this.profile.setXYZW(i++,profile.x,profile.y,profile.z,u===0?0:collapse)
     }
   }
   tick(car:Buggy,j:number){
@@ -207,15 +253,16 @@ class Track {
       this.live=false;this.pressure=0;return
     }
     const d=c.center.distanceTo(this.last)
-    const steer=Math.abs(c.angle),skid=clamp(.173*c.slip+steer*.97)
-    const shear=clamp((car.drift-car.yaw*c.z-car.speed*c.angle)*.24+c.angle,-1,1)
-    const strike=clamp(this.flight*.59+Math.max(0,-car.vel.y)*.14)
-    if(this.flight>0)this.pressure=strike
+    const lateral=lateralSlip(car,j),braking=Math.max(0,c.slip-Math.abs(lateral))
+    const skid=clamp(.19*Math.abs(lateral)+.145*braking+.62*Math.abs(c.angle))
+    const shear=clamp(lateral*.28+c.angle,-1,1)
+    if(this.flight>0)this.pressure=clamp(.245*c.impact+this.flight*.22+Math.max(0,-car.vel.y)*.08)
     this.flight=0
-    this.pressure=Math.max(this.pressure,clamp((c.load-GRAVITY)*.057),.74*skid)
+    this.pressure=Math.max(this.pressure,clamp((c.load-GRAVITY)*.066),.82*skid)
     if(this.live&&d<.092)return
-    const bite=clamp((j<2?.21:.36)*clamp(c.load/GRAVITY)+this.pressure*.78)
-    const width=.266+.054*skid+.019*bite
+    const cruise=smooth(9,22,Math.abs(car.speed))*(1.-skid)
+    const bite=clamp((j<2?.22:.39)*clamp(c.load/GRAVITY)*(1.-.24*cruise)+this.pressure*.81)
+    const width=.252+.056*skid+.047*bite
     dir.set(Math.cos(c.angle),0,Math.sin(c.angle)).applyQuaternion(car.q).multiplyScalar(width)
     tmp.set(bite,skid,shear)
     const phase=-c.rotation*CLEATS/TAU
@@ -254,7 +301,7 @@ class Curtains {
   private head=0
   private written=0
   constructor(scene:T.Scene,atlas:SunAtlas,course:Course,gravel:T.Texture,time:{value:number},
-              rear:T.Vector3[],pulse:T.Vector4){
+              rear:T.Vector3[],pulse:T.Vector4,helmetFrame:{value:T.Matrix4}){
     const geo=this.geo,plane=new T.PlaneGeometry(1,1,3,7)
     geo.setIndex(plane.index)
     geo.setAttribute('position',plane.getAttribute('position'))
@@ -265,10 +312,11 @@ class Curtains {
     const material=new T.ShaderMaterial({
       transparent:true,depthWrite:false,depthTest:true,side:T.DoubleSide,lights:true,
       uniforms:{...surfaceUniforms(atlas,course),map:{value:gravel},time,gravity:{value:GRAVITY},radius:{value:RADIUS},
-        rearA:{value:rear[0]},rearB:{value:rear[1]},pulse:{value:pulse}},
+        rearA:{value:rear[0]},rearB:{value:rear[1]},pulse:{value:pulse},helmetFrame},
       vertexShader:`
         ${sunlight}
         ${reflectedLight}
+        ${pilotClearance}
         ${surveySampling}
         uniform float time,gravity,radius;
         uniform vec3 solar;
@@ -282,10 +330,11 @@ class Curtains {
           if(age<0.||age>min(4.,.16+.7*power))return;
           vec3 up=cross(rolling.xyz,outward.xyz)*sign(rolling.w);
           bool blast=motion.w<0.;
-          float x=2.*uv.x-1.,u=uv.y,angle=blast?.095+outward.w*u:.091+.529*u;
+          float rake=clamp(outward.w-.24,-.65,1.42);
+          float x=2.*uv.x-1.,u=uv.y,angle=blast?.095+outward.w*u:.091+(.518+.163*rake)*u;
           float speed=blast?power*(.24+.82*u):power*(.85+.21*u);
           float lift=speed*sin(angle);
-          float lateral=blast?speed*x*.21:.235+1.19*u+outward.w+.57*x;
+          float lateral=blast?speed*x*.21:.235+1.19*u+outward.w+(.57+.21*rake)*x;
           vec3 velocity=motion.xyz+up*lift+rolling.xyz*(speed*cos(angle)+(blast?.18:.72)*x)
             +outward.xyz*lateral;
           vec3 p=origin.xyz+outward.xyz*(.076*u+.156*x);
@@ -294,10 +343,11 @@ class Curtains {
           p.y-=.5*gravity*age*age;
           vec4 v=viewMatrix*vec4(p,1.);
           gl_Position=projectionMatrix*v;
-          sheet=vec3(x,u,origin.w);
+          sheet=vec3(x,u,origin.w+dot(origin.xz,vec2(.318,.073)));
           float direct=sunAt(p);
           float rim=pow(max(0.,dot(solar,normalize(p-cameraPosition))),5.);
           float visible=smoothstep(1.83,3.48,-v.z)*(1.-smoothstep(42.,68.,-v.z));
+          visible*=clearPilot(v.xyz,viewMatrix);
           float clearance=p.y-bedrock(surveyUV(vec2(p.x,-p.z)));
           float flight=.09+2.*lift/gravity;
           visible*=smoothstep(-.015,.046,clearance)*smoothstep(0.,.025,age)*(1.-smoothstep(.59,1.,age/flight));
@@ -330,11 +380,10 @@ class Curtains {
   clear(){
     this.head=this.written=this.geo.instanceCount=0;this.last.fill(-1)
   }
-  emit(i:number,t:number,car:Buggy,at:T.Vector3,sign:number,side:number,power:number,slip:number,amount:number){
+  emit(i:number,t:number,at:T.Vector3,sign:number,side:number,power:number,slip:number,lateral:number,amount:number){
     if(t-this.last[i]<STEP*2.95)return
     this.last[i]=t
-    dir.copy(car.vel).multiplyScalar(i%4>=2?.97:.87).addScaledVector(axle,-car.drift*.34)
-    dir.y+=clamp(-car.vel.y,-.48,3.6)*.74
+    dir.copy(carry).multiplyScalar(i%4>=2?.97:.87).addScaledVector(axle,-lateral*.34)
     this.fan(t,at,sign,side,power,slip*.76,amount)
   }
   // dir, back and axle hold this sector's velocity and orthogonal axes.
@@ -372,20 +421,21 @@ class Regolith {
   private lastSpeed=[0,0]
   private boost=[0,0]
   private rear=[new T.Vector3(),new T.Vector3()]
-  private wheels=Array.from({length:8},()=>({patch:new T.Vector3(),grounded:false,flight:0,hub:0,last:-1}))
+  private wheels=Array.from({length:8},()=>({patch:new T.Vector3(),grounded:false,flight:0,hub:0,last:-1,rake:0}))
   constructor(scene:T.Scene,atlas:SunAtlas,private course:Course,private fragments:Fragments,
               pulse:T.Vector4,burst:T.Vector4,gravel:T.Texture){
-    this.curtains=new Curtains(scene,atlas,course,gravel,this.time,this.rear,pulse)
+    this.curtains=new Curtains(scene,atlas,course,gravel,this.time,this.rear,pulse,fragments.helmetFrame)
     const geo=this.geo
     geo.setAttribute('position',this.origins);geo.setAttribute('velocity',this.velocity);geo.setAttribute('life',this.life)
     geo.setDrawRange(0,0)
     const m=new T.ShaderMaterial({
-      uniforms:{...surfaceUniforms(atlas,course),travel:this.travel,time:this.time,viewport:this.viewport,
+      uniforms:{...surfaceUniforms(atlas,course),travel:this.travel,time:this.time,viewport:this.viewport,helmetFrame:fragments.helmetFrame,
         gravity:{value:GRAVITY},pulse:{value:pulse},burst:{value:burst},rearA:{value:this.rear[0]},rearB:{value:this.rear[1]}},
       transparent:true,depthTest:true,depthWrite:false,lights:true,
       vertexShader:`
         ${sunlight}
         ${reflectedLight}
+        ${pilotClearance}
         ${surveySampling}
         uniform float time,viewport,gravity;
         uniform vec3 travel,solar;
@@ -416,20 +466,21 @@ class Regolith {
           // A near-lens grain sweeps out a narrow exposure. Limit its
           // angular width independently of the distance it travels.
           float resolution=clamp(viewport/900.,.86,1.64);
-          float width=clamp(size,1.,(fine?9.4:3.22)*resolution);
+          float width=clamp(size,1.,(fine?9.4:3.74)*resolution);
           gl_PointSize=min(width+move,(fine?16.:7.6)*resolution);
           axis=vec3(normalize(path+vec2(.0001)),gl_PointSize/width);
           float visibility=smoothstep(1.83,4.42,depth)*(1.-smoothstep(74.,115.,depth));
+          visibility*=clearPilot(v.xyz,viewMatrix);
           float direct=sunAt(p);
           float forward=pow(max(0.,dot(normalize(p-cameraPosition),solar)),6.);
           float albedo=abs(kind);
           // Integrate the fines as a soft veil. Basalt grains have a dark
           // core even when a sunny face crosses a black cast shadow.
-          float luma=fine?.13+.098*albedo+.068*forward:.014+.064*albedo*albedo;
+          float luma=fine?.13+.098*albedo+.068*forward:.026+.092*albedo*albedo;
           vec3 soil=mix(bounceAt(p)*(fine?.87:.127),vec3(1.,.977,.948)*luma,direct);
           vec3 b=p-burst.xyz;
           soil+=(fine?.32:.09)*(dischargeAt(p)+vec3(.57,.19,.04)*burst.w/(1.+4.*dot(b,b)));
-          float density=(fine?.089:.89)*min(1.,size)*inversesqrt(axis.z);
+          float density=(fine?(kind< -1.?.16:.089):.89)*min(1.,size)*inversesqrt(axis.z);
           color=vec4(soil,visibility*density*(1.-smoothstep(.79,1.,rel)));
         }`,
       fragmentShader:`
@@ -454,7 +505,7 @@ class Regolith {
   clear(){
     this.i=this.written=this.time.value=0;this.geo.setDrawRange(0,0)
     this.curtains.clear();this.lastSpeed.fill(0);this.boost.fill(0);this.rand=randomSequence(345670)
-    for(const w of this.wheels){w.grounded=false;w.flight=0;w.last=-1}
+    for(const w of this.wheels){w.grounded=false;w.flight=w.rake=0;w.last=-1}
   }
   put(at:T.Vector3,v:T.Vector3,d:number,kind:number,duration:number){
     const i=this.i
@@ -492,93 +543,116 @@ class Regolith {
       // Land is a chassis cue, fired at the first contact only. Latch each
       // corner independently, even when several physics ticks share a frame.
       if(!w.grounded&&w.flight>0){
-        const compression=clamp((c.y-w.hub)/STEP,0,3.8)
-        const force=clamp(w.flight*.237+Math.max(0,-car.vel.y)*.17+compression*.153+c.load*.009,.09,1.63)
+        // Live impact is the corner's closing speed relative to the road.
+        // Recorded poses carry hub travel and load instead of this impulse.
+        const compression=clamp((c.y-w.hub)/STEP,0,6)
+        const impact=c.impact||compression
+        const force=clamp(.046+.249*impact+.056*compression+.026*c.load+.14*clamp(w.flight),.05,1.82)
         this.compress(car,actor,j,force)
       }
-      w.grounded=true;w.flight=0
+      w.grounded=true;w.flight=0;w.hub=c.y
       if(c.load<.02||speed<.45&&c.slip<.65)continue
-      const rear=j>=2,side=Math.sign(c.x)
+      wheelFrame(car,j)
+      const rear=j>=2,side=Math.sign(c.x),lateral=lateralSlip(car,j)
       const snag=rear&&side===damagedSide?(.5+.5*Math.cos(this.time.value*21))**2:0
       const slip=clamp(c.slip*.19+.68*snag),boost=rear?thrust:0
       const ca=Math.cos(c.angle),sa=Math.sin(c.angle)
-      axle.set(ca,0,sa).applyQuaternion(car.q)
-      back.set(-sa,0,ca).applyQuaternion(car.q)
+      axle.copy(wheelAxis);back.copy(rollingAxis)
       const rolling=(car.speed-car.yaw*c.x)*ca+(car.drift-car.yaw*c.z)*sa
       const sign=rolling<0?-1:1
       const lug=.5+.5*Math.cos(c.rotation*CLEATS)
-      const load=.58+.42*clamp(c.load/GRAVITY)+.41*clamp((c.load-3)*.09)
+      // A second, lower sheet follows the rise in wheel load as the spring
+      // compresses. Bias the loaded shoulder without mirroring the other jet.
+      const crush=smooth(2.3,14,c.load)*(1-smooth(.065,.24+.059*w.rake,this.time.value-w.last))
+      const curl=crush*w.rake
+      const soil=pocket(w.patch.x*1.41,w.patch.z*1.41)
+      const sideLoad=clamp(.115*side*lateral-.93*axle.y*side+.135*soil+.44*curl,-.42,.48)
+      const load=(.58+.42*clamp(c.load/GRAVITY)+.41*clamp((c.load-3)*.09)+.33*crush)*(1+sideLoad)
       const intensity=clamp(speed/9+.62*slip)
       const count=Math.floor((4+fast*15+drive*4+slip*9+boost*7)*intensity*factor*
         (rear?1.3:.5)*load*(.72+.53*lug)+rand())
-      const power=(1.08+fast*2.76+drive*.61+slip*1.06+boost*1.24+snag*.68)*(rear?1:.76)*(.92+.16*lug)
-      this.curtains.emit(i,this.time.value,car,w.patch,sign,side,power,slip+.41*snag,
+      const power=(1.08+fast*2.76+drive*.61+slip*1.06+boost*1.24+snag*.68+.82*crush)
+        *(rear?1:.76)*(.92+.16*lug+.4*sideLoad)
+      this.curtains.emit(i,this.time.value,w.patch,sign,side,power,slip+.41*snag+sideLoad+.49*crush+.69*curl,lateral,
         (rear?.363:.138)*intensity*load*(.71+.29*fast+.16*drive+.32*slip+.16*boost+.42*snag))
       // Grains peel off the trailing quadrant, with just a fraction of
       // chassis velocity. After leaving the cleat only gravity acts on them.
       for(let k=0;k<count;k++){
         const fine=rand()<.69
-        const fan=rand(),angle=(fine?.113+.478*fan:.23+.55*fan)+.037*lug+.029*rand()
+        const fan=rand(),angle=(fine?.113+.478*fan:.23+.55*fan)+.037*lug+.029*rand()+.21*curl*fan
         const sin=Math.sin(angle),cos=Math.cos(angle)
         const shoulder=(rand()-.45)*.324
         const speedOut=power*(fine?.84+rand()*.22:.73+rand()*.44)
         const lift=speedOut*sin
-        const spray=side*(.27+fan*1.23+shoulder*1.32+rand()*(fine?.4:1.02)+slip*1.13)
+        const spray=side*(.27+fan*1.23+shoulder*1.32+rand()*(fine?.4:1.02)+slip*1.13+sideLoad+.67*crush)
         tmp.copy(w.patch).addScaledVector(axle,side*shoulder)
           .addScaledVector(back,sign*(RADIUS*sin+rand()*.051))
-          .addScaledVector(car.up,RADIUS*(1-cos))
+          .addScaledVector(slope,RADIUS*(1-cos))
         // Powder stays close to the contact fan. Coarser clods separate
         // above and outside it with less inherited forward momentum.
-        const carry=(rear?.88:.81)+.065*fan+.091*rand()-(fine?0:.12)
-        dir.copy(car.vel).multiplyScalar(carry).addScaledVector(back,sign*speedOut*cos)
-          .addScaledVector(axle,spray-(car.drift-car.yaw*c.z)*.29).addScaledVector(car.up,lift)
-        dir.y+=clamp(-car.vel.y,-.48,3.6)*carry
+        const inherit=(rear?.88:.81)+.065*fan+.091*rand()-(fine?0:.12)
+        dir.copy(carry).multiplyScalar(inherit).addScaledVector(back,sign*speedOut*cos)
+          .addScaledVector(axle,spray-lateral*.29).addScaledVector(slope,lift)
         const time=clamp(2*lift/GRAVITY+.11,.18,3.7)
         if(fine)this.put(tmp,dir,.033+rand()*.031,-(.24+.76*fan),time)
         else this.put(tmp,dir,.007+rand()**2*.019,rand(),time)
       }
-      if(rand()<factor*intensity*(fast*.026+slip*.119+boost*.074+snag*.091)*(rear?1:.47)){
+      if(rand()<factor*intensity*load*(fast*.024+slip*.108+boost*.068+snag*.081+.136*crush)*(rear?1:.47)){
         tmp.copy(w.patch).addScaledVector(axle,side*(.159+rand()*.068)).addScaledVector(back,sign*.18)
         tmp.y=this.course.h(tmp.x,-tmp.z)+.028
-        dir.copy(car.vel).multiplyScalar(.81).addScaledVector(back,sign*power*(.64+rand()*.53))
-          .addScaledVector(axle,side*(.53+rand()*1.89+slip*.93)).addScaledVector(car.up,.68+rand()*1.43)
-        this.fragments.kick(tmp,this.time.value,dir,Math.max(slip,boost))
+        dir.copy(carry).multiplyScalar(.81).addScaledVector(back,sign*power*(.64+rand()*.53))
+          .addScaledVector(axle,side*(.53+rand()*1.89+slip*.93+sideLoad)-.31*lateral)
+          .addScaledVector(slope,.54+rand()*1.53+.59*crush)
+        this.fragments.kick(tmp,this.time.value,dir,Math.max(slip,boost,crush))
       }
     }
   }
   compress(car:Buggy,actor:number,j:number,force:number){
     const c=car.corners[j],w=this.wheels[actor*4+j],t=this.time.value,rand=this.rand
-    if(!c.touching||!car.active||t===w.last)return
+    if(!c.touching||!car.active||t-w.last<.075)return
     w.last=t
+    wheelFrame(car,j)
     patch.copy(c.center);patch.y=this.course.h(patch.x,-patch.z)+.024
-    const side=Math.sign(c.x),count=Math.ceil(3+force*4)
-    const heading=(car.speed<0?Math.PI:0)-car.heading-c.angle
+    const side=Math.sign(c.x),sign=car.speed<0?-1:1,lateral=lateralSlip(car,j)
+    const bias=clamp(side*(.14*lateral-1.75*wheelAxis.y),-.31,.36)
+    const loose=pocket(patch.x*1.78,patch.z*1.78)
+    // Retain the footprint and which face of the cleat met the soil. The
+    // spring continues to empty that pocket after the first contact tick.
+    w.rake=clamp(.82*pocket(patch.x*.78,patch.z*.78)+.36*Math.sin(c.rotation*CLEATS)+bias,-.82,.93)
+    const impulse=clamp(force*(1+.26*loose+.19*w.rake+bias),.05,1.94)
+    const count=Math.floor(1.9+impulse*(2.58+1.36*rand())+rand())
+    const axis=.52+.51*rand()+.25*loose+.22*w.rake+bias
+    const cone=.51+.42*rand()+.17*clamp(c.slip*.23)
+    const steep=.27+.23*rand()+.1*impulse+.11*w.rake
     for(let k=0;k<count;k++){
-      // Loose fans, not a ring. The outer flange throws a few high clods
-      // while the inner edge traps most of the displaced soil under the car.
-      const a=heading+side*((k+rand())/count*1.96-.26)
-      back.set(Math.sin(a),0,Math.cos(a));axle.set(back.z,0,-back.x)
-      const power=(1.92+2.53*force)*(.78+.47*rand()),rise=.27+rand()*.38
-      dir.set(car.vel.x,0,car.vel.z).multiplyScalar(.21+.39*rand())
-      this.curtains.fan(t,patch,1,1,power,rise,-force*(.19+.16*rand()))
-      const grains=Math.ceil((12+45*force)*(.61+.74*rand()))
+      const u=2*(k+rand())/count-1,a=clamp(axis+cone*u,-.28,1.89)
+      back.copy(rollingAxis).multiplyScalar(sign*Math.cos(a)).addScaledVector(wheelAxis,side*Math.sin(a))
+      axle.crossVectors(slope,back)
+      const lobe=impulse*(1.13-.48*u*u)*(.69+.57*rand())
+      const power=(1.81+2.69*impulse)*(.72+.55*rand()),rise=steep*(.58+.74*rand())
+      dir.copy(carry).multiplyScalar(.34+.36*rand()).addScaledVector(wheelAxis,-.28*lateral)
+      this.curtains.fan(t,patch,1,1,power,rise,-lobe*(.24+.18*rand()))
+      this.fragments.touchdown(patch,t,carry,back,axle,slope,power,lobe)
+      const grains=Math.ceil(8+49*lobe)
       for(let m=0;m<grains;m++){
-        const u=rand(),speed=power*(.19+.91*u),lift=speed*Math.sin(.096+rise*u)
-        tmp.copy(patch).addScaledVector(axle,(rand()-.44)*.23)
-        dir.set(car.vel.x,0,car.vel.z).multiplyScalar(.19+.44*rand())
-          .addScaledVector(back,speed*Math.cos(.096+rise*u)).addScaledVector(axle,(rand()-.5)*speed*.38)
-        dir.y=lift
-        const fine=rand()<.58
-        this.put(tmp,dir,fine?.014+.029*rand():.006+.019*rand(),fine?-rand():rand(),Math.min(3.8,.09+2*lift/GRAVITY))
+        const fine=rand()<.63,f=rand(),speed=power*(.19+.91*f),angle=.096+rise*f
+        const lift=speed*Math.sin(angle)*(fine?1:1.29)
+        tmp.copy(patch).addScaledVector(axle,(rand()-.44)*.23).addScaledVector(back,.16*rand())
+        dir.copy(carry).multiplyScalar(.32+.47*rand()).addScaledVector(wheelAxis,-.28*lateral)
+          .addScaledVector(back,speed*Math.cos(angle)).addScaledVector(axle,(rand()-.5)*speed*.42)
+          .addScaledVector(slope,lift)
+        this.put(tmp,dir,fine?.023+.036*rand():.007+.02*rand(),fine?-rand():rand(),Math.min(3.8,.09+2*lift/GRAVITY))
       }
-      this.fragments.touchdown(patch,t,car.vel,back,axle,power,force)
     }
   }
-  bounce(p:T.Vector3,v:T.Vector3,size:number){
-    const rand=this.rand
-    for(let i=0;i<5+size*70;i++){
-      dir.set(rand()-.5,.16+.42*rand(),rand()-.5).addScaledVector(v,.23)
-      this.put(p,dir,.011+rand()*.024,-rand(),.24+.35*rand())
+  bounce(p:T.Vector3,v:T.Vector3,size:number,impact:number,up:T.Vector3){
+    const rand=this.rand,energy=clamp(size*impact*5)
+    // A skipping clod releases a small downrange fan of fines and grit.
+    for(let i=0;i<6+energy*17;i++){
+      const mist=i%4!==0,spread=.54+energy*.94
+      dir.set((rand()-.5)*spread,0,(rand()-.5)*spread).projectOnPlane(up)
+        .addScaledVector(v,.09+rand()*.21).addScaledVector(up,.09+rand()*(.24+.46*energy))
+      this.put(p,dir,mist?.041+rand()*.055:.008+rand()*.01,mist?-1.12:rand(),.18+rand()*.32)
     }
   }
   eject(point:T.Vector3){
@@ -613,7 +687,7 @@ class Sparks {
   private mesh:T.Mesh
   private normal=new T.Vector3()
   rand=randomSequence(941741)
-  constructor(scene:T.Scene,private course:Course,dust:Regolith){
+  constructor(scene:T.Scene,private course:Course,dust:Regolith,helmetFrame:{value:T.Matrix4}){
     const geo=this.geo,plane=new T.PlaneGeometry()
     geo.setIndex(plane.index)
     geo.setAttribute('position',plane.getAttribute('position'))
@@ -622,8 +696,9 @@ class Sparks {
     geo.instanceCount=0
     const material=new T.ShaderMaterial({
       depthTest:true,depthWrite:false,transparent:true,blending:T.AdditiveBlending,side:T.DoubleSide,
-      uniforms:{travel:dust.travel,viewport:dust.viewport},
+      uniforms:{travel:dust.travel,viewport:dust.viewport,helmetFrame},
       vertexShader:`
+        ${pilotClearance}
         uniform float viewport;
         uniform vec3 travel;
         attribute vec3 origin,velocity,flare;
@@ -646,9 +721,13 @@ class Sparks {
           needle=vec2(position.x*2.,uv.y);
           float age=flare.x,heat=flare.y;
           float visible=smoothstep(.9,2.25,depth)*(1.-smoothstep(38.,79.,depth));
+          visible*=clearPilot(p,viewMatrix);
           vec3 hot=ion?vec3(.22,3.46,9.8):mix(vec3(4.2,1.02,.12),vec3(.66,1.53,2.44),heat);
           vec3 cold=ion?vec3(.016,.37,1.83):vec3(1.7,.21,.024);
-          energy=mix(hot,cold,age)*visible*(1.-smoothstep(.17,1.,age));
+          // Let the filaments separate from the socket before reaching
+          // full brightness. Otherwise every hot head adds to one pixel.
+          float ignition=ion?.24+.76*smoothstep(0.,.105,age):1.;
+          energy=mix(hot,cold,age)*visible*ignition*(1.-smoothstep(.17,1.,age));
         }`,
       fragmentShader:`
         varying vec2 needle;
@@ -853,9 +932,25 @@ function contact(out:T.Vector3,car:Buggy,side:number,zone:Zone,rival:boolean){
   if(zone==='cell')return out.set(side*.49,1.328-RIDE,1.694)
   if(zone==='hub'){
     const c=car.corners[side<0?2:3]
-    return out.set(c.x+side*.25,c.y+.033,c.z+.019)
+    return out.set(c.x+side*.246*Math.cos(c.angle),c.y,c.z+side*.246*Math.sin(c.angle))
   }
-  return out.set(side*.26,(rival?.797:.762)-RIDE,rival?2.047:1.977)
+  return out.set(side*(rival?.222:.26),(rival?.797:.762)-RIDE,rival?2.019:1.977)
+}
+
+// End points and spark emitters share the same contacts. The Blender
+// assembly in art/pursuer.py uses forward Y, up Z and a floor-level origin.
+function wiring(side:number){
+  const at=(x:number,y:number,z:number)=>new T.Vector3(side*x,z-RIDE,-y)
+  return {
+    retainer:at(.683,-1.806,1.15),edge:at(1.259,-1.774,1.259),
+    fuse:at(.58,-.837,1.346),rail:at(.814,-.424,1.834),collar:at(.319,-.507,2.133),
+    mast:at(.702,-.668,2.064),lamp:at(.506,-2.018,.891),bolt:at(1.127,-1.826,1.31)
+  }
+}
+const left=wiring(-1),right=wiring(1)
+function shortCircuit(out:T.Vector3,side:number,sample:number){
+  const c=side<0?left:right
+  return out.copy(sample<.24?c.retainer:sample<.46?c.edge:sample<.71?c.fuse:sample<.88?c.rail:c.collar)
 }
 function struckSide(car:Buggy,other:Buggy){
   const right=axle.set(1,0,0).applyQuaternion(car.q)
@@ -939,10 +1034,68 @@ function damageStage(g:Encounter){
   return g.airborneHits||g.hits>=3?3:g.hits
 }
 
-// Nine main paths and two short forks around the interceptor, each a run of
-// camera-facing segments. A pixel floor keeps a white filament inside its
-// blue corona at range. Both layers share the same depth-tested geometry.
-const SEGMENTS=11, BOLTS=11
+// Reuse the actual triangles of the rear fins, optical bank and drive
+// sockets. These marks follow hub rotation, leave gaps between the vanes,
+// and cannot project through the back of a panel onto another component.
+function burnContacts(scene:T.Scene,map:T.Texture){
+  const rig=scene.children.find(o=>o.getObjectByName('Wheel2')&&!o.getObjectByName('HelmetRig'))
+  if(!rig)return []
+  const marks=[]
+  for(const side of [-1,1])for(const hub of [false,true]){
+    const part=rig.getObjectByName(hub?(side<0?'Wheel2':'Wheel3'):'Body') as T.Mesh
+    const p=part.geometry.getAttribute('position'),indices=part.geometry.index!,faces:number[]=[]
+    const selected=(j:number)=>hub?p.getX(j)>.09&&p.getY(j)**2+p.getZ(j)**2<.105:
+      p.getZ(j)>1.87&&p.getY(j)<1.01&&side*p.getX(j)>0&&side*p.getX(j)<.69
+    for(let i=0;i<indices.count;i+=3){
+      const a=indices.getX(i),b=indices.getX(i+1),c=indices.getX(i+2)
+      if(selected(a)||selected(b)||selected(c))faces.push(a,b,c)
+    }
+    const geo=new T.BufferGeometry()
+    geo.setAttribute('position',p);geo.setIndex(faces)
+    const age={value:0},centre=hub?new T.Vector3(.234,0,0):new T.Vector3(side*.222,.797,2.015)
+    const mat=new T.ShaderMaterial({
+      transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1,
+      uniforms:{map:{value:map},age,centre:{value:centre},side:{value:side},hub:{value:hub}},
+      vertexShader:`
+        varying vec3 local;
+        void main(){
+          local=position;
+          gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);
+        }`,
+      fragmentShader:`
+        uniform sampler2D map;
+        uniform float age,side;
+        uniform bool hub;
+        uniform vec3 centre;
+        varying vec3 local;
+        void main(){
+          vec3 d=local-centre;
+          float grit=texture2D(map,(d.xy+d.z*vec2(.6,-.74))*.31).r;
+          float r=length(d)+.19*(grit-.61);
+          float soot=(1.-smoothstep(.072,.212,r))*(.66+.29*grit);
+          float heat=(1.-smoothstep(.008,.098,r))*exp(-age*3.7)*smoothstep(.5,.76,grit);
+          // The inner lamp on this circuit trips separately from its two
+          // neighbours. It flickers back briefly before the relay resets.
+          float lamp=0.;
+          if(!hub&&local.z>2.014&&abs(side*local.x-.508)<.048&&abs(local.y-.842)<.047){
+            float reconnect=smoothstep(.89,.99,sin(age*48.)*cos(age*21.));
+            lamp=(1.-reconnect)*(1.-smoothstep(1.16,1.72,age));
+          }
+          gl_FragColor=vec4(vec3(.005,.004,.004)+vec3(2.1,.31,.035)*heat,max(soot,lamp));
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`
+    })
+    const mesh=new T.Mesh(geo,mat)
+    mesh.renderOrder=3;part.add(mesh)
+    marks.push({mesh,side,hub,age,born:-1})
+  }
+  return marks
+}
+
+// Local shorts jump the gaps between conductors. A pixel floor keeps a
+// narrow white filament inside the cyan corona, even at long range.
+const SEGMENTS=10, BOLTS=14
 class RivalDischarge {
   private geo=new T.InstancedBufferGeometry()
   private starts=new T.InstancedBufferAttribute(new Float32Array(BOLTS*SEGMENTS*4),4).setUsage(T.DynamicDrawUsage)
@@ -952,16 +1105,15 @@ class RivalDischarge {
   private shock:T.Sprite
   private bay=new T.Vector3()
   private wheel=new T.Vector3()
-  private fender=new T.Vector3()
-  private rail=new T.Vector3()
-  private mast=new T.Vector3()
   private branch=new T.Vector3()
+  private marks:ReturnType<typeof burnContacts>
   private born=-10
   private zone:Zone='radiator'
   private air=false
   side=1
   fault=-10
-  constructor(scene:T.Scene,texture:T.Texture,viewport:{value:number}){
+  constructor(scene:T.Scene,texture:T.Texture,viewport:{value:number},gravel:T.Texture){
+    this.marks=burnContacts(scene,gravel)
     const geo=this.geo,plane=new T.PlaneGeometry()
     geo.setIndex(plane.index);geo.setAttribute('position',plane.getAttribute('position'))
     geo.setAttribute('start',this.starts);geo.setAttribute('finish',this.ends)
@@ -980,8 +1132,8 @@ class RivalDischarge {
           vec3 p=mix(a,b,position.y+.5);
           vec2 along=normalize(b.xy*(-a.z)+a.xy*b.z+vec2(.000001));
           float pixel=-2.*p.z/(viewport*projectionMatrix[1][1]);
-          float w=max(.073,5.4*pixel)*clamp(.68+.32*start.w,.67,1.28);
-          p.xy+=w*(position.x*vec2(-along.y,along.x)+.21*position.y*along);
+          float w=max(.066,4.8*pixel)*clamp(.63+.37*start.w,.62,1.19);
+          p.xy+=w*(position.x*vec2(-along.y,along.x)+.14*position.y*along);
           gl_Position=projectionMatrix*vec4(p,1.);
           arc=vec2(position.x*2.,start.w);
         }`,
@@ -990,7 +1142,7 @@ class RivalDischarge {
         void main(){
           float x=abs(arc.x);
           float core=1.-smoothstep(.055,.255,x);
-          vec3 energy=vec3(.025,1.18,5.1)*exp(-7.*x*x)+vec3(3.6,5.7,6.9)*core;
+          vec3 energy=vec3(.023,1.04,4.3)*exp(-7.*x*x)+vec3(2.2,4.3,5.6)*core;
           gl_FragColor=vec4(energy*arc.y,1.);
           #include <colorspace_fragment>
         }`
@@ -1002,29 +1154,36 @@ class RivalDischarge {
   }
   clear(){
     this.mesh.visible=this.glow.visible=this.shock.visible=false
+    for(const m of this.marks){m.mesh.visible=false;m.born=-1}
     this.born=this.fault=-10;this.side=1;this.air=false
   }
   strike(t:number,side:number,zone:Zone,air:boolean){
     this.born=t;this.side=side;this.zone=zone;this.air=air
+    for(const m of this.marks)if(m.side===side&&m.hub===(zone==='hub'))m.born=t
   }
   age(t:number){return t-this.born}
-  private bolt(a:T.Vector3,b:T.Vector3,out:number,rise:number,energy:number,rand:()=>number,steps=SEGMENTS){
+  private bolt(a:T.Vector3,b:T.Vector3,energy:number,rand:()=>number,out=0,rise=0,aft=0,tap=false){
     tmp.copy(a)
-    const kink=.105+.068*a.distanceTo(b)+.119*rand()
+    const length=a.distanceTo(b),steps=clamp(Math.ceil(length*13),4,SEGMENTS)
+    const kink=Math.min(.154,length*.248)*(.73+.46*rand())
     for(let j=1;j<=steps;j++){
       const n=this.geo.instanceCount++,u=j/steps,f=4*u*(1-u)
       this.starts.setXYZW(n,tmp.x,tmp.y,tmp.z,energy*(.81+.36*rand()))
       tmp.lerpVectors(a,b,u)
       tmp.x+=f*(out+kink*(rand()-.5))
       tmp.y+=f*(rise+kink*(rand()-.5))
-      tmp.z+=f*(.17+kink*(rand()-.5))
+      tmp.z+=f*(aft+kink*(rand()-.5))
       this.ends.setXYZ(n,tmp.x,tmp.y,tmp.z)
-      if(j===5&&steps===SEGMENTS)this.branch.copy(tmp)
+      if(tap&&j===(steps>>1))this.branch.copy(tmp)
     }
   }
   update(g:Encounter,t:number,light:T.PointLight,pulse:T.Vector4){
     const r=g.rival
     if(!r.active||g.outro){this.clear();return false}
+    for(const m of this.marks){
+      m.mesh.visible=m.born>=0
+      if(m.mesh.visible)m.age.value=t-m.born
+    }
     const age=this.age(t),stage=this.air?3:damageStage(g)
     const duration=stage===3?(this.air?1.92:1.59):stage===2?1.31:.94
     // A replay may open partway through a stun, before any strike event
@@ -1039,52 +1198,58 @@ class RivalDischarge {
     if(!this.mesh.visible)return false
     const frame=Math.floor(t*23),rand=randomSequence((frame+17)*126133)
     const flash=Math.exp(-age*(stage===3?15:22))
-    const energy=live*(.6+.48*rand()+.52*flash)
+    const energy=live*(.66+.35*rand()+.29*flash)
     this.mesh.position.copy(r.pos);this.mesh.quaternion.copy(r.q)
     this.geo.instanceCount=0
-    for(let i=0;i<2;i++){
-      if(i&&(sustain<=0||stage===1&&age>.43))break
-      const side=i?-this.side:this.side
-      const amp=energy*(i?.71:1)
-      // The fairing, rear bow and mast are fixed to the shell. The end on
-      // the outer hub follows the independent suspension, including droop.
-      const bay=contact(this.bay,r,side,'radiator',true)
-      const hub=contact(this.wheel,r,side,'hub',true)
-      const fender=this.fender.set(side*1.244,1.292-RIDE,1.826)
-      const rail=this.rail.set(side*.805,1.812-RIDE,.435)
-      const mast=this.mast.set(side*.702,2.151-RIDE,.621)
-      this.bolt(bay,fender,side*.057,.21,amp,rand)
-      if(sustain<=0)break
-      if(stage>1&&rand()<.74){
-        end.set(side*.688,1.145-RIDE,1.796)
-        this.bolt(this.branch,end,-side*.16,.16,amp*.49,rand,6)
+    // The rear current path follows the foil retainer and steel bow in
+    // art/pursuer.py. Tap actual intermediate vertices for the finer forks.
+    const side=this.side,bay=contact(this.bay,r,side,'radiator',true)
+    const hub=contact(this.wheel,r,side,'hub',true)
+    const {retainer,edge,fuse,rail,collar,lamp,mast,bolt}=side<0?left:right
+    this.bolt(bay,retainer,energy,rand,0,.043,.084,true)
+    if(flash>.12||rand()<.67)this.bolt(this.branch,lamp,energy*.51,rand,0,0,.031)
+    if(sustain>0){
+      this.bolt(retainer,edge,energy,rand,0,.117,.089,true)
+      if(stage>1||rand()<.54)this.bolt(this.branch,bolt,energy*.68,rand,0,.056,.029)
+      // Only the shunted side carries current down to the live motor. The
+      // return fork dances between rim bolts as the independent hub drops.
+      const motor=energy*(this.zone==='hub'?1.13:stage===1&&age>.39?.6+.26*rand():.82)
+      this.bolt(edge,hub,motor,rand,side*.083,.021,.018,true)
+      if(stage>1||rand()<.41){
+        const c=r.corners[side<0?2:3],a=c.rotation+Math.round(rand()*19)*TAU/20
+        end.set(side*.181,.308*Math.cos(a),.308*Math.sin(a)).applyAxisAngle(worldUp,-c.angle)
+        end.x+=c.x;end.y+=c.y;end.z+=c.z
+        this.bolt(this.branch,end,motor*.61,rand,side*.017)
       }
-      this.bolt(fender,hub,side*(.21+.16*rand()),.04,amp*.92,rand)
-      if(age<.39||stage>1||rand()<.58)this.bolt(fender,rail,side*.18,.29,amp,rand)
-      if(stage>1&&(stage===3||rand()<.64)){
-        const front=r.corners[side<0?0:1]
-        end.set(front.x+side*.25,front.y+.102,front.z)
-        this.bolt(rail,end,side*.51,.32,amp*.83,rand)
-      }
-      if(!i&&(stage>1||age<.43)){
-        end.set(-side*.702,2.151-RIDE,.621)
-        this.bolt(mast,end,0,.36+.16*rand(),amp*.83,rand)
+      const feed=energy*(stage===1&&age>.43?.57+.4*rand():1)
+      this.bolt(retainer,fuse,feed*.89,rand,side*.032,.078,.031)
+      this.bolt(fuse,rail,feed*.84,rand,side*.106,.046,.03)
+      this.bolt(rail,collar,feed*.92,rand,0,.048,.074,true)
+      if(stage>1||rand()<.43)this.bolt(this.branch,mast,feed*.56,rand,side*.023,.014,.026)
+      if(stage>1&&(stage===3||rand()<.67)){
+        const opposite=contact(end,r,-side,'radiator',true)
+        this.bolt(bay,opposite,energy*.79,rand,0,-.046,.04)
+        if(stage===3){
+          this.bolt(opposite,(side<0?right:left).retainer,energy*.71,rand,0,.086,.079)
+          end.set(0,2.188-RIDE,.651)
+          this.bolt(collar,end,energy*.76,rand,0,.039,.036)
+        }
       }
     }
     this.starts.needsUpdate=this.ends.needsUpdate=true
     const glow=this.glow,shock=this.shock
     contact(glow.position,r,this.side,sustain?this.zone:'radiator',true).applyQuaternion(r.q).add(r.pos)
-    glow.material.color.setRGB(.098,1.62,4.72)
-    glow.material.opacity=energy*(.53+flash*1.5)
-    glow.scale.setScalar(1.28+.39*stage+flash*1.91)
+    glow.material.color.setRGB(.076,1.39,4.12)
+    glow.material.opacity=energy*(.46+flash*.68)
+    glow.scale.setScalar(1.12+.34*stage+flash*.89)
     if(shock.visible){
       shock.position.copy(glow.position)
-      shock.material.color.setRGB(4.8,7.4,8.2)
-      shock.material.opacity=flash*(stage===3?2.3:1)
+      shock.material.color.setRGB(1.46,3.27,4.63)
+      shock.material.opacity=flash*(this.air?1.32:stage===3?1:.73)
       shock.material.rotation=this.side*.19
-      shock.scale.set((stage===3?7.1:3.5)*(.67+.33*flash),.22+.58*flash,1)
+      shock.scale.set((this.air?6.7:stage===3?4.7:2.74)*(.67+.33*flash),.14+.27*flash,1)
     }
-    const power=energy*(3.4+stage*1.6+flash*15)
+    const power=energy*(3.1+stage*1.4+flash*7.8)
     if(power>light.intensity){
       light.position.copy(glow.position).add(dir.set(this.side*.19,.42,.18).applyQuaternion(r.q))
       light.color.setRGB(.09,.58,1);light.intensity=power;light.distance=2.84
@@ -1092,7 +1257,7 @@ class RivalDischarge {
     // Reproject the spill from the damaged drive on every frame, so it
     // travels with the rover and falls off naturally if it leaves the road.
     tmp.set(this.side*.53,-.13,1.23).applyQuaternion(r.q).add(r.pos)
-    const spill=sustain*(1.24+.51*stage+flash*(4.7+stage))*(.87+.17*rand())+fault*.69
+    const spill=sustain*(1.24+.51*stage+flash*(3.84+.69*stage))*(.87+.17*rand())+fault*.69
     pulse.set(tmp.x,tmp.y,tmp.z,spill)
     return true
   }
@@ -1219,15 +1384,15 @@ export class Effects {
   private flashLight=new T.PointLight(0xffffff,0,1.17,2)
   private nextFault=0
   constructor(scene:T.Scene,atlas:SunAtlas,private course:Course,gravel:T.Texture,glow:T.Texture,kit:T.Group){
-    this.fragments=new Fragments(scene,kit,course,(p,v,size)=>this.dust.bounce(p,v,size),atlas)
+    this.fragments=new Fragments(scene,kit,course,(p,v,size,impact,up)=>this.dust.bounce(p,v,size,impact,up),atlas,gravel)
     this.dust=new Regolith(scene,atlas,course,this.fragments,this.pulse,this.burst,gravel)
-    this.sparks=new Sparks(scene,course,this.dust)
+    this.sparks=new Sparks(scene,course,this.dust,this.fragments.helmetFrame)
     this.vents=new Vents(scene,glow)
     this.trails=Array.from({length:8},()=>new Track(scene,course,gravel,atlas,this.pulse))
     this.streaks=Array.from({length:6},(_,i)=>new Streak(scene,glow,i%2===0))
     this.burns=Array.from({length:6},()=>new Scorch(scene,course,gravel,this.dust.time))
     this.short=new PlayerShort(scene,glow)
-    this.discharge=new RivalDischarge(scene,glow,this.dust.viewport)
+    this.discharge=new RivalDischarge(scene,glow,this.dust.viewport,gravel)
     this.exhaust=new Exhaust(scene,gravel,this.dust.time,this.pulse,atlas)
     scene.add(this.flashLight)
     this.muzzle=[flare(scene,glow,0x84f6ff),flare(scene,glow,0xff7a32)]
@@ -1261,7 +1426,7 @@ export class Effects {
     const cascade=age<.45+stage*.092
     this.nextFault=t+(cascade?.043+rand()*.034:.079+rand()**2*(g.stun?.149:.31))*(1-.43*damage)
     const side=rand()<.77?this.discharge.side:-this.discharge.side
-    if(rand()<.48)patch.set(side*.72,1.76-RIDE,.71)
+    if(rand()<.48)shortCircuit(patch,side,rand())
     else contact(patch,r,side,rand()<.59?'hub':'radiator',true)
     patch.applyQuaternion(r.q).add(r.pos)
     if(stage>1)this.discharge.fault=t
@@ -1271,7 +1436,7 @@ export class Effects {
         // Secondary shorts run along the upper bow and shower the side
         // panels. Slower than the initial jet so they stay on the silhouette.
         const s=rand()<.73?this.discharge.side:-this.discharge.side
-        patch.set(s*(.45+rand()*.42),1.39+rand()*.59-RIDE,.45+rand()*1.19).applyQuaternion(r.q).add(r.pos)
+        shortCircuit(patch,s,rand()).applyQuaternion(r.q).add(r.pos)
         dir.set(s*(.84+rand()*5.7),(rand()-.34)*7.3,(rand()-.45)*5.1)
           .applyQuaternion(r.q).addScaledVector(r.vel,.84)
         this.sparks.put(t,patch,dir,2,.16+.26*rand(),.014+.011*rand())
@@ -1310,18 +1475,20 @@ export class Effects {
     if(rival){
       this.discharge.strike(t,side,zone,air)
       this.nextFault=t+.086
-      const stage=air?3:damageStage(g),count=78+44*stage
+      const stage=air?3:damageStage(g),count=62+42*stage+(air?39:0)
       this.pulse.set(patch.x,patch.y,patch.z,5+stage)
       // The initial jet sprays aft and out from the contact. Flashover
       // sheds shorter filaments along the bow and through the other hubs.
       for(let j=0;j<count;j++){
-        const primary=j<count*.56,s=primary||rand()<.64?side:-side
+        const primary=j<count*.46,s=primary||rand()<(stage===1?.96:.75)?side:-side
+        const crown=air&&j>=count-39
         if(primary)contact(patch,car,s,zone,true)
-        else if(rand()<.42)contact(patch,car,s,'hub',true)
-        else patch.set(s*(.64+rand()*.38),1.32+rand()*.63-RIDE,.52+rand()*.94)
+        else if(crown)patch.copy((s<0?left:right).collar)
+        else if(rand()<.29)contact(patch,car,s,'hub',true)
+        else shortCircuit(patch,s,rand())
         patch.applyQuaternion(car.q).add(car.pos)
         const a=TAU*rand(),speed=3.6+rand()**1.47*(10+stage*3.5)
-        dir.set(Math.cos(a)+s*(primary?.45:.16),Math.sin(a)*.77+.084,.15+rand()*1.39)
+        dir.set(Math.cos(a)+s*(primary?.45:.16),Math.sin(a)*.77+(crown?.91:.084),.15+rand()*1.39)
           .normalize().multiplyScalar(speed).applyQuaternion(car.q).addScaledVector(car.vel,.62+.37*rand())
         this.sparks.put(t,patch,dir,rand()<.84?2:rand()*.31,.16+rand()**1.29*(.23+.086*stage),.009+rand()*.015)
       }
@@ -1362,7 +1529,12 @@ export class Effects {
       this.strike(g,e.cue==='stagger',strength>1,t)
     }else if(e.cue==='bump'){
       const actor=e.actor===1?1:0,car=actor?g.rival:g.player
-      for(let j=0;j<4;j++)if(car.corners[j].load>GRAVITY)this.dust.compress(car,actor,j,strength*.56)
+      // Delayed wheel contacts already fire in trail(). Only chassis bumps
+      // need a secondary burst, weighted by the load on each corner.
+      if(p.distanceToSquared(car.pos)<.25)for(let j=0;j<4;j++){
+        const load=car.corners[j].load
+        if(load>GRAVITY)this.dust.compress(car,actor,j,strength*clamp(load*.082,.16,.73))
+      }
     }else if(e.cue==='fire'||e.cue==='incoming'){
       const v=e.cue==='fire'?this.pulse:this.burst
       v.set(p.x,p.y,p.z,.86)
