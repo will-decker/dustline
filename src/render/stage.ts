@@ -13,7 +13,7 @@ import { bearing,CUT,type Angle } from '../director'
 import { clamp, damp, mix, receivers,relics, smooth } from '../simulation/course'
 const arenaCover=receivers.concat(relics)
 const ahead=new T.Vector3(),side=new T.Vector3(),target=new T.Vector3()
-const from=new T.Vector3(),startQ=new T.Quaternion()
+const boom=new T.Vector3(),focus=new T.Vector3()
 const worldUp=new T.Vector3(0,1,0)
 export class Stage {
   budget=new FrameBudget()
@@ -53,7 +53,9 @@ export class Stage {
   private surge=new Spring(12,8)
   private crest=new Spring(11.5,8.5)
   private titleOffset=new T.Vector3()
+  private titleAim=new T.Vector3()
   private titleHeading=0
+  private launchBearing=0;private launchRange=0
   private filmView!:Encounter
   private launch=0; private startFov=44
   drive={value:1}
@@ -128,6 +130,13 @@ export class Stage {
     if(this.film.enabled)renderer.setRenderTarget(this.film.target)
     renderer.render(this.scene,camera)
     this.cockpit.warm(renderer,this.scene,camera)
+    // The Latin font subset lacks the route arrows. Resolve their system
+    // fallback during loading so the first fork doesn't stall the chase.
+    const labels=document.createElement('canvas').getContext('2d')
+    if(labels){
+      labels.font='500 15px "IBM Plex Mono",monospace'
+      labels.measureText('← →')
+    }
     renderer.setRenderTarget(previous)
     enemy.root.visible=false
     effects.clear()
@@ -152,7 +161,7 @@ export class Stage {
   }
   light(x:number,y:number,z:number) {
     // Lock the shadow frustum to the sun's texel lattice.
-    const basis=side.crossVectors(SUN,new T.Vector3(0,1,0)).normalize()
+    const basis=side.crossVectors(SUN,worldUp).normalize()
     const vertical=ahead.crossVectors(basis,SUN)
     const center=this.sun.target.position.set(x+7*Math.sin(this.heading),y,z-7*Math.cos(this.heading))
     const dx=center.dot(basis),dy=center.dot(vertical)
@@ -194,11 +203,13 @@ export class Stage {
     this.car.reset();this.enemy.reset();this.film.reset();this.now=0
   }
   launchFromTitle(game:Encounter){
-    // Match the angle on the rover across the cut from the crater to the
-    // start line. Never interpolate between the two world locations.
-    startQ.setFromAxisAngle(worldUp,this.titleHeading-game.player.heading)
-    from.copy(this.titleOffset).applyQuaternion(startQ).add(game.player.pos)
-    startQ.multiply(this.camera.quaternion)
+    // Carry the title composition across the cut in rover space. Both
+    // the focus and the boom travel with the accelerating start-line car.
+    const offset=this.titleOffset
+    this.launchRange=Math.hypot(offset.x,offset.z)
+    this.launchBearing=Math.atan2(offset.x,offset.z)+this.titleHeading
+    this.camera.getWorldDirection(this.titleAim).multiplyScalar(this.launchRange)
+      .add(offset).applyAxisAngle(worldUp,this.titleHeading-game.player.heading)
     this.startFov=this.camera.fov
     this.launch=this.film.reduced?0:1
   }
@@ -369,13 +380,13 @@ export class Stage {
       const steer=motion*speed*(this.rear?-1:1)
       const sway=this.sway.step(steer*clamp(-.53*car.steer-.64*car.yaw-.14*car.drift,-.84,.84),dt)
       const bank=this.bank.step(steer*clamp(-.052*car.yaw-.016*car.steer+.004*car.drift,-.055,.055),dt)
-      // Let the tyres load the boom up the face of a rise, then hold it low
-      // until the rear axle has cleared the crest. Ignore single-wheel skips.
+      // The wheel poses follow their contact patches immediately. Only
+      // trail a rising chassis once the last tyre has left the ground.
       const pressure=smooth(1.06,2.7,car.compression)
       const climb=smooth(.42,1.8,car.vel.y)
       const preload=(pressure*(.07+.14*climb)+.09*climb*clamp(car.ground/2)+.105*car.shock)*speed
-      const release=smooth(0,.17,car.air)*(1-smooth(.21,.57,car.air))
-      const load=this.crest.step(motion*(preload+.19*release+clamp(.09*car.vel.y,-.1,.2)),dt)
+      const release=climb*smooth(0,.21,car.air)*(1-smooth(.49,1.18,car.air))
+      const load=this.crest.step(motion*(preload+.54*release+clamp(.09*car.vel.y,-.1,.2)),dt)
       const elevation=smooth(.14,2,car.pos.y-this.maps.course.h(car.x,car.s)-RIDE)
       const lift=elevation*smooth(.024,.37,car.air)
       this.airPull=damp(this.airPull,lift,lift>this.airPull?4.6:3.4,dt)
@@ -383,12 +394,17 @@ export class Stage {
       const lead=(r.x-car.x)*ahead.x+(car.s-r.s)*ahead.z
       const across=Math.abs(lateral)
       const follow=r.active&&!game.hidden&&!this.rear
-      const overtaking=smooth(-1,2,(car.vel.x-r.vel.x)*ahead.x+(car.vel.z-r.vel.z)*ahead.z)
+      const closing=(r.vel.x-car.vel.x)*ahead.x+(r.vel.z-car.vel.z)*ahead.z
+      const overtaking=smooth(-1,2,-closing)
       const hang=clamp(this.airPull+smooth(.025,.42,car.air))
       const margin=a?0:overtaking
-      const framing=follow?smooth(-9-margin,-2.5-margin,lead)*(1-smooth(17,32,across))*(a?.48:1):0
+      // A car charging up from behind earns room as its nose reaches
+      // the edge of the shot. A receding car still eases out of frame.
+      const approaching=motion*smooth(.6,5,closing)*(1-smooth(-1,4,lead))
+      const entry=mix(-9-margin,-5.3,approaching)
+      const framing=follow?smooth(entry,-2.5-margin,lead)*(1-smooth(17,32,across))*(a?.48:1):0
       const joint=framing*(1-smooth(8,24,lead))*smooth(2.7,7,across)
-      this.alongside=damp(this.alongside,joint,joint>this.alongside?5.5:3.7,dt)
+      this.alongside=damp(this.alongside,joint,joint>this.alongside?5.5+4.3*approaching:3.7,dt)
       this.trackSide=damp(this.trackSide,follow?clamp(lateral*.15,-1,1):0,4.1,dt)
       // Let the interceptor fall out of shot on a pass. The trailing car
       // used to add almost seven metres of retreat on top of the jump.
@@ -411,20 +427,24 @@ export class Stage {
         smooth(1075,1121,car.s)*(1-smooth(1161,1190,car.s))*smooth(.4,-9,lead)*(1-smooth(22,34,-lead)):0
       this.sweep=damp(this.sweep,arc,5.6,dt)
       this.pull=damp(this.pull,overpass*(.72+clamp(-lead*.47,0,2.05)+high*.16),6,dt)
-      const ambush=!a&&!this.rear&&game.sector===0?
-        motion*smooth(2,9,car.speed)*smooth(67,83,car.s)*(1-smooth(88,114,car.s)):0
+      const ambush=follow&&!a?motion*this.alongside*(1-smooth(1.5,8,lead))*smooth(1,6,across):0
+      // A brief rear-quarter view separates the front and rear tyres.
+      // Yield to a shared shot or the overhead pass, and to the terrain
+      // clearance check below. A small hop has almost no airPull.
+      const reveal=a||this.rear?0:motion*this.airPull*(1-.8*this.alongside)*(1-this.crossing)*
+        smooth(.09,.57,car.air)*(1-smooth(.59,1.42,car.air))*smooth(.11,1.26,car.vel.y)
       // Give side-by-side drivers a little breathing room at the lip.
       // As the suspension extends, spend that room on the hanging wheels.
       const distance=(a?8.68+speed*.32:7.11-speed*.39)-this.rush*.95+surge+.5*smooth(.76,.46,cam.aspect)+
         this.airPull*.74+this.alongside*.94+this.passPull+this.passSide*(.64-.46*this.airPull)+this.pull
       const h=this.maps.course.h(car.x+ahead.x*12,car.s-ahead.z*12)-this.maps.course.h(car.x,car.s)
       this.camPitch=damp(this.camPitch,clamp(h/12,-.12,.09),2.5,dt)
-      this.armHeight=damp(this.armHeight,car.pos.y,10.2,dt)
-      this.armHeight=clamp(this.armHeight,car.pos.y-.32,car.pos.y+.23)
+      this.armHeight=damp(this.armHeight,car.pos.y,10.2-4.4*motion*release,dt)
+      this.armHeight=clamp(this.armHeight,car.pos.y-.32-.14*motion*release,car.pos.y+.23)
       cam.position.copy(car.pos).addScaledVector(ahead,-distance)
       const stance=a?3.12-.37*this.rush:1.89-.14*speed-.41*this.rush
       cam.position.y=this.armHeight+stance-this.camPitch*3+this.flightLift*this.airPull
-      cam.position.y-=load+.79*dip+.041*shudder+.072*this.thrust
+      cam.position.y-=load+2.02*reveal+.47*dip+.027*shudder+.072*this.thrust
       cam.position.y+=this.crossing*(.49+.116*high)-this.sweep*.33
       cam.position.y=Math.max(cam.position.y,this.maps.course.h(cam.position.x,-cam.position.z)+.74)
       target.copy(car.pos).addScaledVector(ahead,7.1)
@@ -432,15 +452,16 @@ export class Stage {
       // Aim high for the overhead pass only. When the rival leads on
       // the other route, looking that far up cuts off the rear tyres.
       const overhead=this.crossing*(1-.66*smooth(2,12,lead))
-      target.y+=overhead*(.35+high*.442)-load*.32-.21*dip
+      target.y+=overhead*(.35+high*.442)+1.49*reveal-load*.32-.21*dip
       const pursuit=framing*(1-smooth(23,51,lead))*(1-this.crossing*.35)
       const pan=pursuit*clamp(lateral*(.22+.084*this.alongside+.04*this.airPull),-3.34,3.34)
-      this.pan=damp(this.pan,pan+ambush*1.16*(1-.69*this.alongside),5.2,dt)
+      this.pan=damp(this.pan,pan+.38*ambush*this.trackSide,5.2+4.5*approaching,dt)
       const lateralRoom=clamp(cam.aspect/1.76,.28,1)
       const framePan=this.pan*lateralRoom
-      target.addScaledVector(side,clamp(-car.drift*.15,-.68,.68)+framePan)
-      cam.position.addScaledVector(side,sway-.17*framePan+lateralRoom*(ambush*.68+
-        this.trackSide*(this.airPull*this.flightSide+this.alongside*1.72)))
+      const quarter=2.04*reveal*this.trackSide*lateralRoom
+      target.addScaledVector(side,clamp(-car.drift*.15,-.68,.68)+framePan-.78*quarter)
+      cam.position.addScaledVector(side,sway-.17*framePan+quarter+lateralRoom*
+        this.trackSide*(this.airPull*(this.flightSide+.67*motion)+this.alongside*1.72-.23*ambush))
       const slide=this.trackSide*this.passSide*(1-this.crossing)
       cam.position.addScaledVector(side,slide*1.45*lateralRoom)
       target.addScaledVector(side,slide*1.51*lateralRoom)
@@ -499,21 +520,31 @@ export class Stage {
         cam.position.lerp(side.set(x,Math.max(car.pos.y+1.31,this.maps.course.h(x,-z)+.92),z),arrival)
         target.lerp(ahead.set(car.pos.x-.953,car.pos.y+.673,car.pos.z+1.51),arrival)
       }
-      cam.lookAt(target)
-      if(!this.film.reduced){
-        cam.rotateZ(bank+.009*shudder+this.impact*.011*Math.sin(52*this.impactAge))
-        cam.rotateX(.024*surge-.041*dip-.011*shudder-this.impact*.016*Math.cos(31*this.impactAge)+
-          speed*car.ground*.00027*Math.sin(38*this.now))
-      }
       const lens=(a?54:48)+this.tuck*6.5+this.alongside*3.8+this.passSide*2.45-arrival*6+ambush*2.8+this.airPull*.94+this.crossing*4.31
       cam.fov=lens+speed*3.45+this.rush*8.05+this.thrust*6.55+smooth(1.28,.59,cam.aspect)*20
+      if(this.rear)this.launch=0
       if(this.launch>0){
-        this.launch=Math.max(0,this.launch-dt/1.22)
-        const weight=smooth(0,1,this.launch)
-        cam.position.lerp(from,weight)
-        cam.position.y+=Math.sin(weight*Math.PI)*.14
-        cam.quaternion.slerp(startQ,weight)
-        cam.fov+=(this.startFov-cam.fov)*weight
+        // Dive to the outside rear hub, swing around it, then crane up
+        // into the live boom. Interpolate polar coordinates so the arc
+        // never takes a shortcut through the wheel or the cargo rack.
+        this.launch=Math.max(0,this.launch-dt/1.58)
+        const u=1-this.launch,dive=smooth(0,.36,u),swing=smooth(.26,.94,u),rise=smooth(.38,1,u)
+        const narrow=smooth(1.42,.68,cam.aspect)
+        boom.copy(cam.position).sub(car.pos)
+        const bearing=mix(mix(this.launchBearing,.79,dive),Math.atan2(boom.dot(side),-boom.dot(ahead)),swing)
+        const range=mix(mix(this.launchRange,4.86*Math.max(1,.86/cam.aspect),dive),Math.hypot(boom.x,boom.z),rise)
+        cam.position.copy(car.pos).addScaledVector(side,range*Math.sin(bearing)).addScaledVector(ahead,-range*Math.cos(bearing))
+        cam.position.y=Math.max(this.maps.course.h(cam.position.x,-cam.position.z)+.51,
+          car.pos.y+mix(mix(this.titleOffset.y,-.247,dive),boom.y,rise))
+        focus.copy(this.titleAim).lerp(boom.set(0,.255+.19*narrow,0),smooth(0,.46,u)).add(car.pos)
+        target.lerp(focus,1-rise)
+        cam.fov=mix(mix(this.startFov,46+25*narrow,dive),cam.fov,rise)
+      }
+      cam.lookAt(target)
+      if(!this.film.reduced){
+        cam.rotateZ(bank-.009*ambush*this.trackSide+.009*shudder+this.impact*.011*Math.sin(52*this.impactAge))
+        cam.rotateX(.024*surge-.026*dip-.008*shudder-this.impact*.016*Math.cos(31*this.impactAge)+
+          speed*car.ground*.00027*Math.sin(38*this.now))
       }
     }
     if(this.seated){

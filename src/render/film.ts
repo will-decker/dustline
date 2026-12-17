@@ -282,17 +282,20 @@ export class Film {
         vec3 world=p.xyz/p.w;
         float da=distance(world,truck),db=distance(world,opponent);
         float nearCar=min(da,db);
+        if(nearCar<=4.5&&(nearCar>=2.47||centre.a>=.5))return c;
         vec4 prev=oldVP*vec4(world,1.);
         float edge=smoothstep(.17,.79,length((uv-.5)*vec2(size.y/size.x,1.)));
         float road=edge*smoothstep(.018,.096,p.w)*(1.-smoothstep(.35,.68,uv.y));
         float sweep=.61+road*(.5+.81*kinetic.x);
         vec2 delta=shutter*sweep*(uv-(prev.xy/max(.1,prev.w)*.5+.5));
-        delta*=smoothstep(2.43,3.12,nearCar)*smoothstep(.39,.98,centre.a);
+        // Keep the berms behind both axles in focus. Feather in metres
+        // so the sharp patch follows the tyres through a turn or a jump.
+        delta*=smoothstep(4.5,5.65,nearCar)*smoothstep(.39,.98,centre.a);
         bool rotating=false;
         // Follow each spinning cleat through the shutter interval. Use
         // the true wheel transform from the previous draw, which also
         // accounts for steering, suspension travel and replay time scale.
-        if(nearCar<2.47){
+        if(nearCar<2.47&&centre.a<.5){
           int i=da<db?0:4;
           vec3 local=world-(da<db?truck:opponent);
           int j=i+(dot(local,hubs[i+1]-hubs[i])>0.?1:0)+(dot(local,hubs[i+2]-hubs[i])>0.?2:0);
@@ -304,14 +307,15 @@ export class Film {
             vec2 v=(uv-(last.xy/max(.1,last.w)*.5+.5))*shutter;
             // A shorter exposure keeps the shape of the tread visible.
             if(dot(v,v)<.016){
-              delta=.42*v;
+              delta=.26*v;
               rotating=true;
             }
           }
         }
         float px=length(delta/size);
         if(px<.52)return c;
-        delta*=min(1.,(.012+.012*road*kinetic.x)/(px*size.y));
+        float span=rotating?.0042:.012+.012*road*kinetic.x;
+        delta*=min(1.,span/(px*size.y));
         // Mirrored pairs keep the shutter centred. The depth test keeps
         // bright road texels out of dark rotating cleats and vice versa.
         vec3 acc=c;
