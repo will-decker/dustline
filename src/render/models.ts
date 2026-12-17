@@ -2,6 +2,7 @@ import * as T from 'three'
 import { enamel } from '../palette'
 import { distantShadow,SUN,type SunAtlas } from './sun'
 import { gameFile } from './file'
+import { Spring } from './cockpit'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { Buggy, RIDE, RADIUS } from '../simulation/buggy'
@@ -13,8 +14,13 @@ export async function model(name:string) {
 }
 // Each assembly shares a single material. Drive its finish from the same
 // recorded suspension and travel data in live play, replays and stills.
-type FinishState={mechanics:T.Vector3,weather:T.Vector3}
+type FinishState={mechanics:T.Vector3,weather:T.Vector3,posture:T.Vector3}
 const systems=new WeakMap<T.Material|Buggy,FinishState>()
+
+// The upper suit shares the Body draw with the chassis. Use the same
+// shoulder weights for the colour pass and the sun's depth pass.
+const rigInputs='attribute vec2 _rig; uniform vec3 posture;\n'
+const rigVertex='transformed+=posture*_rig.y;'
 
 // The two vehicles use metre-scale assembly coordinates and the same
 // baked finish channels. Keep the marks attached as each part articulates.
@@ -55,8 +61,13 @@ const chassisFinish=`
       float track=(.13*fade+.21*arch)*(.48+.53*underside+.74*recess);
       coat=.46*coat+(.38+.62*systems.x)*track*fines+shelter*fines*(.64+.36*systems.x);
       coat+=cell*(.14+.22*systems.x)*underside*fines;
-      // Fines kicked onto the recovery bar catch on its upper lip.
-      coat+=guard*(.051+.14*max(0.,N.y))*(.56+.44*systems.x)*fines;
+      // Dust thrown aft sticks to the axle boots and bumper return,
+      // under the folded fender lip and in the sockets of the fasteners.
+      float returnLip=arch*smoothstep(.19,.38,abs(abs(pn.z)-1.38));
+      float undertray=smoothstep(1.58,1.85,pn.z)*(1.-smoothstep(.57,.78,pn.y));
+      float traps=max(axleDust,max(returnLip*(.31+.69*underside),undertray*(.34+.66*underside)));
+      traps=max(traps,bolt*(.24+.76*recess)*(1.-bevel));
+      coat+=(.43*traps+guard*(.081+.14*max(0.,N.y)))*(.48+.52*systems.x)*fines;
       coat*=mix(1.,.38,webbing);
       coat*=mix(1.,.59,paint);
       coat*=mix(1.,.22,float(tag>5.));
@@ -133,7 +144,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
   // One draw per rigid assembly. Surface channels come from the Blender bake.
   const mat=new T.MeshPhysicalMaterial({vertexColors:true,anisotropy:.48})
   const vehicle=rival||!!charge
-  const state={mechanics:new T.Vector3(),weather:new T.Vector3()}
+  const state={mechanics:new T.Vector3(),weather:new T.Vector3(),posture:new T.Vector3()}
   systems.set(mat,state)
   mat.customProgramCacheKey=()=> (rival?'oxide':charge?'meridian':'porcelain')+(atlas?'-sun':'')
   mat.onBeforeCompile=(shader)=>{
@@ -146,16 +157,19 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
     shader.uniforms.drive=drive??{value:1}
     shader.uniforms.systems={value:state.mechanics}
     shader.uniforms.weather={value:state.weather}
+    shader.uniforms.posture={value:state.posture}
     shader.uniforms.solar={value:SUN}
     shader.vertexShader=`attribute vec4 _surface;
+    ${vehicle?rigInputs+'varying float axleDust;':''}
     varying vec4 finish;
     varying vec3 surfacePos, surfN, globalPos, brushAxis;
     `+shader.vertexShader.replace('#include <begin_vertex>',`
       #include <begin_vertex>
       finish=_surface;
+      ${vehicle?rigVertex+'axleDust=_rig.x;':''}
       surfacePos=position;
       surfN=normal;
-      globalPos=(modelMatrix*vec4(position,1.)).xyz;
+      globalPos=(modelMatrix*vec4(transformed,1.)).xyz;
       // Exported assemblies have no UVs. Transport the grain direction
       // with each part, including the moving suspension and mirrored rims.
       vec3 tool=abs(normal.x)>.91?vec3(0.,.12,1.):vec3(1.,0.,.12);
@@ -168,6 +182,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       uniform vec4 boom;
       uniform sampler2D soil;
       uniform float charge, online, drive;
+      ${vehicle?'varying float axleDust;':''}
       varying vec4 finish;
       varying vec3 surfacePos, surfN, globalPos, brushAxis;
     `+shader.fragmentShader.replace('#include <color_fragment>',`
@@ -218,14 +233,19 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       // and down in the recesses between the 38 rows of chevrons.
       if(tag==2.){
         float radius=length(pn.yz);
-        float edge=smoothstep(.087,.166,abs(pn.x));
-        float face=smoothstep(.518,.534,radius)*max(0.,dot(N.yz,pn.yz)/max(.01,radius));
-        float fill=smoothstep(.31,.431,radius)*(1.-face);
-        float packedDust=(.13+.25*systems.x)*fill*(.54+.72*(1.-ao))+.072*edge;
-        coat=clamp(.017+packedDust*clamp(.58+1.24*(grime-dust)+.61*(dx-.59),.17,1.36),.01,.48);
-        base=mix(base,vec3(.079,.077,.074),.67*face);
+        float edge=smoothstep(.094,.166,abs(pn.x));
+        float face=smoothstep(.517,.534,radius)*max(0.,dot(N.yz,pn.yz)/max(.01,radius));
+        // The shoe stands 25 mm proud of the carcass. Dust packs between
+        // rows and against their flanks, leaving their contact faces wiped.
+        float trough=smoothstep(.437,.506,radius)*(1.-smoothstep(.511,.533,radius));
+        float fill=max(trough,.46*edge*smoothstep(.314,.384,radius))*(1.-face);
+        float packedDust=(.41+.43*systems.x)*fill*(.74+.58*(1.-ao));
+        float grit=clamp(.83+1.57*(grime-dust)+1.34*(.59-dx)+.48*(scratch-wear),.12,1.43);
+        coat=clamp(.019+packedDust*grit,.01,.68);
+        base=mix(base,vec3(.055,.054,.053),.84*face);
+        dent+=coat*vec2(dx-grime,scratch-wear)*.29;
         chipped=0.;
-        ao*=.75+.25*face+.08*edge;
+        ao*=.83+.17*face+.07*edge;
       }else if(tag==3.){
         // Woven insulation on the moving cuffs and pressure suit.
         vec2 w=vec2(t.x+t.y,t.x-t.y)*1290.;
@@ -264,7 +284,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       if(base.r>base.g*3.&&base.g>.055&&finish.b<.01){
         base.g*=.94; coat*=.87;
       }
-      diffuseColor.rgb=mix(base,vec3(.297,.288,.271),coat);
+      diffuseColor.rgb=mix(base,tag==2.?vec3(.392,.385,.369):vec3(.297,.288,.271),coat);
       diffuseColor.rgb*=mix(.506+.35*grime+.45*dx,1.,gold*.92);
       diffuseColor.rgb*=.78+.22*ao;
       ${rival?`
@@ -367,27 +387,31 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       reflectedLight.indirectSpecular*=ao;
       reflectedLight.directDiffuse*=mix(.66,1.,ao);
       vec3 worldN=transformDirectionByInverseViewMatrix(nonPerturbedNormal,viewMatrix);
-      ${atlas?`float visibility=filteredShade(globalPos+worldN*.113+solar*.086,worldN);
-      visibility=mix(visibility,1.,.72*(1.-smoothstep(14.,29.,distance(globalPos,cameraPosition))));
+      float visibility=${atlas?'filteredShade(globalPos+worldN*.113+solar*.086,worldN)':'1.'};
+      ${atlas?`
+      ${vehicle?'':'visibility=mix(visibility,1.,.72*(1.-smoothstep(14.,29.,distance(globalPos,cameraPosition))));'}
       reflectedLight.directDiffuse*=mix(.09,1.,visibility);
       reflectedLight.directSpecular*=visibility;`:''}
       float grazing=pow(1.-clamp(dot(normal,geometryViewDir),0.,1.),3.);
       float earth=max(0.,dot(worldN,normalize(vec3(-.299,.232,-1.))));
       float shade=1.-smoothstep(.006,.17,dot(reflectedLight.directDiffuse,vec3(.213,.715,.072)));
       ${vehicle?`
-      // Integrate the lower hemisphere. Sunlit ground is warm grey, the
-      // occluded part sees mostly cool earthlight. Leave the sky and the
-      // cast shadow itself alone, including the black beneath the tyres.
+      // The environment probe was baked in full sun. Remove that fill
+      // under cover, retaining a little reflected light from nearby open
+      // regolith. Self-shadow alone must not switch off the hemisphere.
       float ground=${atlas?'groundVisibility(globalPos,worldN,weather.x)':'1.'};
       float down=max(0.,-worldN.y);
       float hemisphere=.43+.57*down-.36*max(0.,worldN.y);
-      vec3 bounce=mix(vec3(.057,.071,.086),vec3(.179,.17,.154),ground);
+      float sky=mix(visibility,ground,.21+.29*down);
+      reflectedLight.indirectDiffuse*=mix(.52,1.,sky);
+      reflectedLight.indirectSpecular*=mix(.48,1.,sky);
+      vec3 bounce=mix(vec3(.066,.061,.056),vec3(.179,.17,.154),ground*(.54+.46*visibility));
       bounce*=hemisphere*(.36+.64*ao)*(.49+.51*shade)*(1.-gold);
       reflectedLight.indirectDiffuse+=bounce*material.diffuseContribution;
       reflectedLight.indirectSpecular+=bounce*material.specularColorBlended*(.51+.42*material.roughness);
       `:''}
       reflectedLight.indirectSpecular*=1.+.54*gold+.22*polished;
-      reflectedLight.indirectSpecular+=ao*shade*grazing*(.23+.77*earth)*vec3(.026,.055,.091);
+      reflectedLight.indirectSpecular+=ao*shade*grazing*(.23+.77*earth)*vec3(.026,.055,.091)${vehicle?'*(.42+.58*sky)':''};
       reflectedLight.indirectSpecular+=ao*grazing*gold*vec3(.102,.06,.017);
     `).replace('#include <opaque_fragment>',`
       #include <opaque_fragment>
@@ -406,6 +430,40 @@ export function bindMesh(group:T.Object3D,mat:T.Material) {
     if(o instanceof T.Mesh){o.material=mat; o.castShadow=true;o.receiveShadow=true}
   })
 }
+
+// Bake two weights once per shared assembly. Wheel and arm coordinates
+// overlap the helmet and gloves, so position alone cannot identify a hub.
+function rigWeights(mesh:T.Mesh,pilot?:T.Vector3){
+  const geo=mesh.geometry
+  if(geo.hasAttribute('_rig'))return
+  const pos=geo.getAttribute('position'),surface=geo.getAttribute('_surface')
+  const weights=new Uint8Array(pos.count*2)
+  if(mesh.name.startsWith('Wheel')){
+    for(let i=0;i<pos.count;i++){
+      const radius=Math.hypot(pos.getY(i),pos.getZ(i))
+      // Motor seal, two rows of captive bolts and the stepped bead.
+      const ring=Math.min(Math.abs(radius-.141),Math.abs(radius-.315))
+      weights[2*i]=255*(1-smooth(.29,.352,radius))*(.34+.66*(1-smooth(.012,.048,ring)))
+    }
+  }else if(mesh.name.startsWith('Arm')){
+    for(let i=0;i<pos.count;i++)weights[2*i]=255*(.41+.59*smooth(.11,.4,pos.getX(i)))
+  }else if(mesh.name==='Body'&&pilot){
+    for(let i=0;i<pos.count;i++){
+      const x=Math.abs(pos.getX(i)),y=pos.getY(i),z=pos.getZ(i)
+      // Pin the waist, elbows and life support hoses near the pack.
+      const cloth=Math.round(surface.getZ(i)*255)===3
+      if((cloth&&x<.54)||(x<.24&&y<1.69&&z>-.25&&z<.29))
+        weights[2*i+1]=255*smooth(1.19,1.56,y)*(1-smooth(.26,.45,Math.abs(z)))
+    }
+    const depth=mesh.customDepthMaterial=new T.MeshDepthMaterial({depthPacking:T.RGBADepthPacking})
+    depth.onBeforeCompile=shader=>{
+      shader.uniforms.posture={value:pilot}
+      shader.vertexShader=rigInputs+shader.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\n'+rigVertex)
+    }
+  }
+  geo.setAttribute('_rig',new T.BufferAttribute(weights,2,true))
+}
+
 const up=new T.Vector3(0,1,0),springVec=new T.Vector3()
 export class Rig {
   wheels:T.Object3D[]=[]
@@ -413,6 +471,8 @@ export class Rig {
   springs:T.Object3D[]=[]
   private hands:(T.Object3D|undefined)[]
   private head?:T.Object3D
+  private neck=new T.Vector3()
+  private heave=new Spring(20,10)
   private whip?:T.Object3D
   private state?:FinishState
   private flex=0
@@ -422,7 +482,9 @@ export class Rig {
     this.state=systems.get(mat)
     this.hands=['GloveL','GloveR'].map(id=>root.getObjectByName(id))
     this.head=root.getObjectByName('HelmetRig')
+    if(this.head)this.neck.copy(this.head.position)
     this.whip=root.getObjectByName('AerialRig')
+    root.traverse(o=>{if(o instanceof T.Mesh)rigWeights(o,this.head?this.state?.posture:undefined)})
     bindMesh(root,mat)
     for(let i=0;i<4;i++){
       const sign=i%2===0?-1:1
@@ -436,7 +498,9 @@ export class Rig {
   reset(){
     // Photo scrubbing resets the moving fittings *after* pose(). Keep
     // that frame's tyre deposits and brake load when reposing the driver.
-    if(this.state)this.state.mechanics.z=0
+    if(this.state){this.state.mechanics.z=0;this.state.posture.set(0,0,0)}
+    this.heave.reset()
+    this.head?.position.copy(this.neck)
     this.head?.rotation.set(0,0,0)
     for(const h of this.hands)h?.rotation.set(0,0,0)
     this.whip?.rotation.set(0,0,0)
@@ -454,21 +518,39 @@ export class Rig {
     }
     if(!this.head||!this.whip)return
     const p=g.player,r=g.rival
-    const deflection=.162*p.steer
+    // Look through the turn. As another driver closes, check the side
+    // window before their front wheel draws level, then return to the road.
+    const sin=Math.sin(p.heading),cos=Math.cos(p.heading)
+    const dx=r.x-p.x,ds=r.s-p.s
+    const lateral=dx*cos-ds*sin,lead=dx*sin+ds*cos
+    const closing=(r.vel.x-p.vel.x)*sin-(r.vel.z-p.vel.z)*cos
+    const glance=r.active&&!g.hidden&&!title?smooth(-7,-2,lead)*(1-smooth(1,14,lead))*
+      smooth(.65,2.8,Math.abs(lateral))*(1-smooth(9,18,Math.abs(lateral))):0
+    const urgency=glance*(.46+.54*smooth(.45,4.8,closing))
+    const watch=r.active&&!g.hidden?clamp(urgency+.1+.61*smooth(0,.21,g.warning)+.25*smooth(.02,.29,p.air)):0
+    const look=clamp(Math.atan2(lateral,lead),-1.08,1.08)*watch*smooth(-8,-2,lead)
+    const turn=clamp(.59*p.steer+.52*p.yaw-.12*p.drift,-1,1)
+    const brace=g.boosting?.68+.32*g.boostSurge:0
+    const bob=this.heave.step(.056*p.shock+.012*smooth(1.4,4,p.compression)-.014*smooth(0,.21,p.air),dt)
+    if(this.state){
+      const shift=this.state.posture
+      shift.x=damp(shift.x,.059*turn+.04*look,8.4,dt)
+      shift.y=-bob
+      shift.z=damp(shift.z,.036*brace-.025*urgency-.031*p.shock,10.6,dt)
+      this.head.position.copy(this.neck).add(shift)
+    }
+    const deflection=.24*p.steer
     for(let i=0;i<2;i++){
       const hand=this.hands[i]
       if(!hand)continue
       const sign=i?1:-1
-      hand.rotation.x=damp(hand.rotation.x,sign*deflection-.08*p.shock,13.4,dt)
+      hand.rotation.x=damp(hand.rotation.x,-sign*deflection+.073*brace-.13*p.shock,13.4,dt)
       hand.rotation.y=sign*hand.rotation.x*.14
     }
-    const theta=Math.atan2(r.x-p.x,r.s-p.s)-p.heading
-    const look=r.active&&!g.hidden?clamp(Math.atan2(Math.sin(theta),Math.cos(theta)),-.834,.834):0
-    const notice=smooth(78,88,p.s)*(1-smooth(107,135,p.s))
-    const watch=clamp(notice+(g.warning>0?.61:.1)+.66*smooth(.02,.24,p.air))
-    this.head.rotation.y=damp(this.head.rotation.y,title?-.17+.125*Math.sin(.6*t):-look*watch-p.steer*.19,6.15,dt)
-    this.head.rotation.x=damp(this.head.rotation.x,.024*Math.sin(t*1.87)-.064*p.shock+.049*g.hitFlash,7.6,dt)
-    this.head.rotation.z=damp(this.head.rotation.z,-p.drift*.027,5.7,dt)
+    const yaw=title?-.17+.125*Math.sin(.6*t):clamp(-look-.34*turn,-1.12,1.12)
+    this.head.rotation.y=damp(this.head.rotation.y,yaw,7.8+6.4*urgency,dt)
+    this.head.rotation.x=damp(this.head.rotation.x,.024*Math.sin(t*1.87)+.15*brace-2.4*bob+.12*g.hitFlash,12.6,dt)
+    this.head.rotation.z=damp(this.head.rotation.z,-.155*turn-.084*look,8.6,dt)
     const inertia=clamp((p.vel.y-this.lastVel)*.72,-1.8,1.8)
     this.whipSpeed+=inertia
     this.lastVel=p.vel.y
