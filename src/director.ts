@@ -14,23 +14,26 @@ export interface Angle {
 // Select the side of each tracking shot from the recorded encounter. A
 // crossing duel may have two vehicles closing at over 30 m/s. A chase has
 // almost no relative velocity. Neither should put the rival over the driver.
-export const CUT=.746
+export const CUT=.7
 export function bearing(offset:number,progress:number,front:boolean){
   const sign=Math.sign(offset)||1
   // Keep the selected azimuth exact at the peak, including in photo mode.
-  return front?offset+sign*(.26-.56*smooth(CUT,1,progress)):
+  return front?offset+sign*(.085-.54*smooth(CUT,1,progress)):
     offset+sign*.72*(smooth(0,CUT,progress)-smooth(0,CUT,.5))
 }
 // Integrate a smooth speed ramp. The derivative stays positive, so event
 // playback and frame-by-frame scrubbing never run backwards at impact.
-export function filmTime(start:number,end:number,u:number){
+export function filmTime(start:number,end:number,u:number,peak=(start+end)/2){
   if(u<=0)return start
   if(u>=1)return end
   const phase=2*Math.PI*u
-  // Spend more of the low tracking shot on contact and rebound. The
-  // correction vanishes at the peak and both ends of the recorded take.
-  const settle=1.5*Math.max(0,2*u-1)**3*(1-u)
-  return mix(start,end,u+(.81*Math.sin(phase)+.035*Math.sin(2*phase))/(2*Math.PI)+settle)
+  // Pick up speed on the descent, ease across axle contact in the low
+  // shot, then release into the recovery. Keep the peak time exact.
+  const settle=.112*smooth(.56,.76,u)*smooth(.967,.765,u)
+  const t=u+(.81*Math.sin(phase)+.035*Math.sin(2*phase))/(2*Math.PI)+settle
+  // Even when a run begins or ends close to the action, the centre frame
+  // must resolve to the recorded event, including its one-shot telemetry.
+  return t<.5?mix(start,peak,t*2):mix(peak,end,t*2-1)
 }
 export function plan(frames:Sample[],start:number,end:number,at:number,focus:number){
   const near=frames.reduce((a,b)=>Math.abs(a.t-at)<Math.abs(b.t-at)?a:b)
@@ -43,15 +46,23 @@ export function plan(frames:Sample[],start:number,end:number,at:number,focus:num
   const dish=Math.hypot(DISH.x-p[0],DISH.s+p[2])<112
   const landmark=dish?Math.atan2(DISH.x-p[0],DISH.s+p[2]):Math.atan2(-.299,1)
   const airborne=p[11]===0
-  const touchdown=frames.some(f=>f.t>at&&f.t<=end&&f.events.some(([cue,,actor])=>cue==='land'&&!actor))
+  const touchdown=frames.find(f=>f.t>at&&f.t<=end&&f.events.some(([cue,,actor])=>cue==='land'&&!actor))
+  let launch:Sample|undefined
+  if(airborne)for(const f of frames){
+    if(f.t>=at)break
+    if(f.t>=start&&f.actor[0][11]>0)launch=f
+  }
   const path:{x:number,z:number,u:number,dist:number,importance:number}[]=[]
   for(let i=0,j=0;i<=60;i++){
-    const u=i/60,t=filmTime(start,end,u)
+    const u=i/60,t=filmTime(start,end,u,at)
     while(j+1<frames.length&&frames[j+1].t<=t)j++
     const [a,b]=frames[j].actor
     if(!b[10])continue
     const x=b[0]-a[0],z=b[2]-a[2]
-    path.push({x,z,u,dist:Math.hypot(x,z),importance:1+6*Math.exp(-((t-at)**2)/.16)})
+    // Favor clear sight lines during release, the pulse and axle contact.
+    const event=u>CUT?touchdown:launch
+    const importance=1+6*Math.exp(-((t-at)**2)/.16)+(event?3*Math.exp(-((t-event.t)**2)/.1):0)
+    path.push({x,z,u,dist:Math.hypot(x,z),importance})
   }
   const choose=(front:boolean)=>{
     let best=-Infinity,azimuth=0
@@ -72,9 +83,9 @@ export function plan(frames:Sample[],start:number,end:number,at:number,focus:num
             // The second shot tracks the local pilot. Keep the approaching
             // camera clear of the rival, even if it crosses our landing.
             const nearLens=Math.hypot(lateral,depth+10)
-            if(depth<-.4&&depth> -13)quality-=8*smooth(4.84,1.42,lateral)
-            if(depth>=-.4&&dist<37)quality-=3.2*smooth(4.9,1.7,lateral*10/(10+depth))
-            quality-=16*smooth(5.6,2.7,nearLens)
+            if(depth<-.4&&depth> -13)quality-=8*importance*smooth(4.84,1.42,lateral)
+            if(depth>=-.4&&dist<37)quality-=3.2*importance*smooth(4.9,1.7,lateral*10/(10+depth))
+            quality-=16*importance*smooth(5.6,2.7,nearLens)
           }else{
             const both=focus*smooth(.4,2.5,dist)*smooth(84,54,dist)
             const ratio=lateral/Math.max(.1,dist)

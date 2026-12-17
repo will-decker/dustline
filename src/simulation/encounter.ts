@@ -16,9 +16,9 @@ const jolt=new Vector3()
 // and recovery time (s). The second strike throws the tail out and
 // rolls the body the other way as the outside wheels bite.
 const stagger=[
-  {cut:.29,kick:.56,pitch:495,yaw:1000,roll:600,duration:1.62},
-  {cut:.36,kick:2.6,pitch:765,yaw:2120,roll:-1100,duration:1.78},
-  {cut:.43,kick:2.75,pitch:945,yaw:2530,roll:1370,duration:2.03}
+  {cut:.29,kick:1.04,pitch:495,yaw:1120,roll:600,duration:1.86},
+  {cut:.36,kick:2.35,pitch:765,yaw:2120,roll:-1070,duration:2.16},
+  {cut:.43,kick:2.85,pitch:945,yaw:2530,roll:1320,duration:2.5}
 ]
 export const COOLDOWN=.71
 export const WARN=1.16
@@ -118,6 +118,9 @@ export class Encounter {
   private gate=false
   private flew=false
   private bumpLock=0
+  private strikeSide=0
+  private recoveryTime=0
+  private brakeOnContact=0
   private updateRocks:ReturnType<Course['install']>
   readonly arena?:Arena
   readonly goal:number
@@ -141,7 +144,9 @@ export class Encounter {
   get nearMissFlash(){return this.skills[0].nearMissFlash}
   get rivalHealth(){return .88**(this.hits+.5*this.airborneHits)}
   get rivalDamage(){return 1-this.rivalHealth}
-  private get staggerLevel(){return this.airborneHits?2:clamp(this.hits-1,0,2)}
+  // A replay and a room guest can derive the same lamp/panel damage
+  // stages from the existing hit counters. No additional wire fields.
+  get rivalDamageStage(){return this.airborneHits?3:Math.min(this.hits,3)}
   private readonly hazards:ReturnType<typeof hazards>
   private saved?:Checkpoint
   constructor(readonly course:Course,readonly mode:Mode='quick') {
@@ -162,6 +167,7 @@ export class Encounter {
     this.blockedFor=0
     this.energy=100
     this.warning=this.timer=this.stun=this.cooldown=this.hitFlash=this.hitMark=this.flash=this.fireFlash=this.bumpLock=0
+    this.strikeSide=this.recoveryTime=this.brakeOnContact=0
     this.hidden=this.joined=this.fork=this.gate=this.flew=false
     this.first=true
     this.sector=start;this.saved=saved
@@ -192,6 +198,7 @@ export class Encounter {
     this.saved={time:this.elapsed,charge:this.energy,hits:this.hits,shots:this.shots,airHits:this.airborneHits,longest:this.longest,
       boostCharge:this.boostCharge,dodges:this.dodges,skills:this.skills[0].snapshot()}
     this.joined=false;this.first=true;this.stun=this.warning=0
+    this.strikeSide=this.recoveryTime=this.brakeOnContact=0
     this.pulses.length=0;this.timer=0;this.hidden=false;this.gate=false
     this.cue('sector',undefined,index)
   }
@@ -303,17 +310,25 @@ export class Encounter {
         }else{
           this.hits++
           if(pulse.air)this.airborneHits++
-          const r=this.rival,hit=stagger[this.staggerLevel]
-          this.stun=pulse.air?2.64:hit.duration
+          const r=this.rival,hit=stagger[this.rivalDamageStage-1]
+          this.stun=this.recoveryTime=pulse.air?2.6:hit.duration
           // Pitch into the brakes and slew the tail away from the strike.
           // Unloaded tyres cannot arrest rotation as quickly as planted ones.
-          const side=Math.sign(r.x-pulse.source.x)||1
-          const grip=.34+.66*r.ground/4
-          jolt.set(-hit.pitch,side*hit.yaw,side*hit.roll).multiplyScalar(grip).applyQuaternion(r.q)
-          r.body.applyTorqueImpulse(jolt,true)
-          const kick=side*hit.kick*r.ground/4*clamp(1-side*r.drift*.45)
-          r.pulseBrake(hit.cut*(.5+.5*smooth(5,16,r.speed)),kick)
-          this.hitMark=.34;this.timer=this.stun+1.29;this.warning=0
+          const side=this.strikeSide=Math.sign(r.x-pulse.source.x)||1
+          // Regenerative braking saturates under full motor power. A
+          // boosting rival carries some extra speed through the slide.
+          const regen=r.boosting?21.5/Math.max(21.5,r.speed):1
+          const cut=hit.cut*(.5+.5*smooth(5,16,r.speed))*regen
+          if(r.ground){
+            const purchase=1-.78*smooth(.8,2.7,r.vel.y)
+            const grip=(.34+.66*r.ground/4)*purchase
+            jolt.set(-hit.pitch,side*hit.yaw,side*hit.roll).multiplyScalar(grip).applyQuaternion(r.q)
+            r.body.applyTorqueImpulse(jolt,true)
+            const room=smooth(4.5,.5,side*(r.x-line(r.s,2)))
+            const kick=side*hit.kick*r.ground/4*clamp(1-side*r.drift*.45)*room*purchase
+            r.pulseBrake(cut,kick)
+          }else this.brakeOnContact=cut
+          this.hitMark=.34;this.timer=this.stun+1.12;this.warning=0
           this.cue('stagger',this.rival.pos,pulse.air?2:1)
           this.award(0,pulse.air?'airHit':'hit')
         }
@@ -346,15 +361,22 @@ export class Encounter {
     // before the first charge.
     const ambush=!this.sector&&!this.hits?smooth(127,100,r.s):0
     if(ambush)goal+=(19.2+7.8*smooth(90,71,r.s)-goal)*ambush
-    let motor=1
+    let motor=1,correction=0,brakeBias=0
     if(this.stun>0){
-      const level=this.staggerLevel
-      // The damaged inverter cuts in and out under load. Let the tyres
-      // find traction again before the AI resumes its closing surge.
-      const sputter=level===2?(.5+.5*Math.cos(this.stun*19))**3:0
-      const recovery=smooth(.48,0,this.stun)
-      motor=1-(.12+.04*level+.75*sputter)*(1-recovery)
-      const pace=.71-.045*level+(.34+.045*level)*smooth(3,-3,lead)+.14*recovery-.09*sputter
+      const level=this.rivalDamageStage-1,age=this.recoveryTime-this.stun
+      // First the struck side grabs, then the pilot catches the tail.
+      // Unwind against actual slip and the road ahead, never a pose target.
+      const grab=1-smooth(.08,.36,age)
+      const catchTail=smooth(.12,.43,age)*smooth(1.38,.66,age)
+      const recovery=smooth(.85,.08,this.stun)
+      const sputter=(1-grab)*(.5+.5*Math.cos(age*(17+level)))**3
+      motor=1-Math.min(.96,(.11+.04*level+.57*grab+(.43+.16*level)*sputter)*(1-recovery))
+      brakeBias=this.strikeSide*(.23*grab+.13*sputter)
+      const lane=r.x-line(r.s,2)
+      correction=(clamp(r.drift*.22,-.52,.52)*catchTail
+        -this.strikeSide*(.23*grab+.24*smooth(.62,1.08,age))
+        -clamp(lane*.14,-.55,.55))*(1-recovery)
+      const pace=.71-.045*level+(.37+.045*level)*smooth(3,-3,lead)+.18*recovery-.09*sputter
       goal=Math.min(goal,Math.max(2,p.speed*pace))
     }
     const change=[420,868,1260][this.sector]
@@ -372,6 +394,13 @@ export class Encounter {
       const side=Math.sign(r.x-p.x)||1
       deflect+=side*pressure*(.87+.32*Math.sin(this.elapsed*3.2))
     }
+    // At Overdrive speeds the outside line would carry the recovering
+    // rival sideways across the ridge. Cut inside the bend and square up
+    // before the lip, leaving the low road and a leading rival alone.
+    if(long&&!this.sector&&this.hits&&r.s<240){
+      const close=smooth(8,-1,lead)*smooth(16.8,20.6,p.speed)*smooth(5,2,Math.abs(p.x-line(p.s)))
+      deflect-=close*smooth(115,150,r.s)*smooth(240,211,r.s)*(2.5+2.7*smooth(164,205,r.s))
+    }
     const dir=Math.atan2(line(r.s+look,2)+deflect-r.x,look)
     const error=Math.atan2(Math.sin(dir-r.heading),Math.cos(dir-r.heading))
     const turn=this.sector?clamp(error*2.4-r.yaw*.19-r.drift*.025,-.81,.81):clamp(error*2.45-r.yaw*.35,-.56,.56)
@@ -387,8 +416,14 @@ export class Encounter {
         return
       }
     }
-    const rivalDrive={throttle:1,steer:turn,brake:false}
-    r.step(rivalDrive,goal,motor)
+    // Once the tail is caught, answer a powered overtake through the
+    // rival's own capacitor. The straight dish approach allows a later
+    // lift than the bend at the ridge. Motor cuts still interrupt a burst.
+    const recovering=this.stun<.54||(lead< -1&&this.recoveryTime-this.stun>.75)
+    const open=this.sector===0?r.s<jump-19:this.sector===1&&r.s>643&&r.s<jump-5
+    const boost=long&&open&&this.hits>0&&p.boosting&&recovering&&lead<5
+    const rivalDrive={throttle:1,steer:clamp(turn+correction,-1,1),brake:false,boost}
+    r.step(rivalDrive,goal,motor,brakeBias)
   }
   private pursuit(){
     const p=this.player,r=this.rival
@@ -446,6 +481,10 @@ export class Encounter {
     const prevSpeed=p.speed
     p.step(drive);this.advanceAI();this.updateRocks?.(p,r);this.world.step()
     p.sync();if(r.active)r.sync()
+    if(this.brakeOnContact&&r.active&&r.ground){
+      r.pulseBrake(this.brakeOnContact)
+      this.brakeOnContact=0
+    }
     this.trackDrive(0)
     // A stalled rover can still reverse. Leave room for a standing start,
     // a deliberate stop and a rollover before offering the recovery controls.
