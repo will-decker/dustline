@@ -6,7 +6,7 @@ import {bearing,CUT,filmTime} from '../src/director'
 import {Recorder,Playback} from '../src/reel'
 import type {Effects} from '../src/render/traces'
 import {neutral} from '../src/simulation/arena'
-import {pursue} from '../src/simulation/buggy'
+import {pursue,RADIUS,RIDE} from '../src/simulation/buggy'
 import {CRATER,DISH,GOAL,GATE_X,line,STEP,type Mode} from '../src/simulation/course'
 import {Encounter} from '../src/simulation/encounter'
 import {sample} from '../src/simulation/frame'
@@ -241,6 +241,146 @@ test('ground and air hits recharge on impact, build style, wear the rival and ex
     g.step(neutral,neutral)
     assert.equal(g.combo+g.comboTimer,0)
     assert.equal(g.styleScore,1000)
+  })
+})
+
+test('the ambush closes fast, then three strikes brake on contact and throw the rival progressively farther off line',()=>{
+  drive('chase',g=>{
+    const p=g.player,r=g.rival
+    let closing=0,passed=0
+    const impacts:{time:number;cut:number;yaw:number;roll:number;slide:number;duration:number}[]=[]
+    for(let i=0;i<2100&&passed<3;i++){
+      const fire=i%4===0&&p.s>95&&g.warning>.1&&!g.hidden&&g.hits<3
+      const speed=r.speed,w=r.body.angvel()
+      g.step(pursue(p,0))
+      if(fire)g.fire(aim(g))
+      if(r.active&&r.s<p.s&&!g.hits)closing=Math.max(closing,r.speed-p.speed)
+      if(g.hits>impacts.length){
+        assert.ok(r.s>p.s&&r.speed<p.speed)
+        const after=r.body.angvel()
+        impacts.push({time:g.elapsed,cut:1-r.speed/speed,yaw:Math.abs(after.y-w.y),
+          roll:Math.abs(after.z-w.z),slide:0,duration:g.stun})
+      }
+      const hit=impacts[passed]
+      if(!hit)continue
+      if(g.elapsed-hit.time<.85)hit.slide=Math.max(hit.slide,Math.abs(r.drift))
+      if(g.elapsed-hit.time>1.4){
+        assert.ok(r.s<p.s-.5&&g.stun>0,'the player must overtake before the rival recovers')
+        passed++
+      }
+    }
+    assert.ok(closing>8)
+    assert.equal(passed,3)
+    const [first,second,third]=impacts
+    assert.ok(first.cut>.25&&first.cut<.30&&first.yaw>.5&&first.roll>.7)
+    assert.ok(second.slide>2&&third.slide>3)
+    for(const key of ['cut','yaw','roll','slide','duration'] as const){
+      assert.ok(first[key]<second[key]&&second[key]<third[key],key+' should escalate')
+    }
+  })
+})
+
+test('an opening air hit repeatedly slows the loaded rear wheel, then releases it',()=>{
+  drive('chase',g=>{
+    const p=g.player,r=g.rival,tyre=r.corners[3]
+    p.reset(line(110),110,16.7);r.reset(line(120,2),120,19)
+    p.body.setTranslation({x:p.x,y:p.pos.y+2.3,z:p.pos.z},true);p.sync(0)
+    for(let i=0;i<12;i++)g.step(pursue(p,0))
+    g.fire(aim(g))
+    for(let i=0;i<60&&!g.hits;i++)g.step(pursue(p,0))
+    assert.equal(g.airborneHits,1)
+    assert.ok(g.stun>2.4&&r.speed<12)
+    let locked=false,cycles=0
+    for(let i=0;i<390;i++){
+      const rotation=tyre.rotation
+      g.step(pursue(p,0))
+      if(!tyre.touching||!g.stun)continue
+      const rollingSpeed=Math.abs(tyre.rotation-rotation)*RADIUS/STEP
+      if(rollingSpeed<r.speed*.4)locked=true
+      if(locked&&rollingSpeed>r.speed*.7){cycles++;locked=false}
+    }
+    assert.ok(cycles>=3)
+    assert.equal(g.stun,0)
+    assert.ok(r.speed>16&&r.corners.every(c=>!c.lock))
+  })
+})
+
+test('a grounded Duel strike brakes either driver immediately without steering for them',()=>{
+  for(const side of [0,1] as const)drive('private',g=>{
+    const a=g.arena!,p=a.cars[side],r=a.cars[1-side]
+    p.reset(-20,CRATER-18,14);r.reset(-20,CRATER,16)
+    const origin=p.pos.clone();origin.y+=1
+    const direction=r.pos.clone().sub(origin);direction.y+=.51
+    a.fire(side,new Ray(origin,direction.normalize()))
+    for(let i=0;i<40;i++){
+      const speed=r.speed,yaw=r.yaw
+      g.step(gas,gas)
+      if(!a.hits[side])continue
+      assert.ok(r.ground>0)
+      close(r.speed/speed,.71,.01)
+      close(r.yaw,yaw,.01)
+      return
+    }
+    assert.fail('Duel strike never arrived')
+  })
+})
+
+test('the 43 m dish jump unloads every wheel, pitches over, strikes front first and rebounds through ride height',()=>{
+  drive('chase',g=>{
+    const p=g.player,hub=RADIUS-RIDE
+    g.sector=1;p.reset(line(675),675,16.7)
+    let peakPitch=0,extended=0
+    for(let i=0;i<900&&!p.landing;i++){
+      g.step(pursue(p,0))
+      if(!p.ground){
+        peakPitch=Math.max(peakPitch,p.up.z)
+        if(p.corners.every(c=>!c.touching&&c.y<hub-.17))extended+=STEP
+      }
+    }
+    assert.equal(Math.round(p.jumpDistance),43)
+    assert.ok(extended>2&&peakPitch>.13&&p.up.z<-.07)
+    assert.ok(p.landing>2&&p.shock>.9&&p.ground===1)
+    const contact=[-1,-1,-1,-1],squash=[0,0,0,0],rebound=[0,0,0,0]
+    for(let i=0;i<240;i++){
+      p.corners.forEach((c,j)=>{
+        if(c.impact>2&&contact[j]<0)contact[j]=i*STEP
+        if(i*STEP<.4)squash[j]=Math.max(squash[j],c.y-hub)
+        if(i*STEP>.5)rebound[j]=Math.max(rebound[j],hub-c.y)
+      })
+      g.step(pursue(p,0))
+    }
+    assert.ok(contact.every(t=>t>=0&&t<.2))
+    assert.ok(Math.min(...contact.slice(2))-Math.max(...contact.slice(0,2))>.06)
+    assert.ok(squash.every(s=>s>.22)&&rebound.every(s=>s>.07))
+    assert.ok(p.corners.every(c=>c.touching&&Math.abs(c.y-hub)<.035))
+    assert.deepEqual(g.signals.filter(e=>e.cue==='land'||e.cue==='bump'||e.cue==='perfect_land')
+      .map(e=>e.cue),['land','bump','perfect_land'])
+  })
+})
+
+test('the low replay shot separates both axles through staggered contact and the first rebound',()=>{
+  drive('chase',g=>{
+    const p=g.player,recorder=new Recorder()
+    g.sector=1;p.reset(line(675),675,16.7)
+    for(let i=0;i<984;i++){
+      g.step(pursue(p,0))
+      recorder.record(g);g.signals.length=0
+    }
+    const take=recorder.finish()!,playback=new Playback(g,take,effects)
+    assert.equal(take.action,'Lunar jump')
+    let partial=0,packed=0
+    for(let frame=Math.ceil(CUT*360);frame<=360;frame++){
+      playback.seek(frame)
+      if(p.ground>0&&p.ground<4){
+        const view=Math.abs(bearing(take.forward,frame/360,true))
+        assert.ok(view>Math.PI/2&&view<2.3)
+        partial++
+      }
+      if(p.corners.every(c=>c.y>RADIUS-RIDE+.17))packed++
+    }
+    assert.ok(partial>=6&&packed>=5)
+    assert.ok(p.corners.every(c=>c.y<RADIUS-RIDE+.14))
+    playback.restore()
   })
 })
 

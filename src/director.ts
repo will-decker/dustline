@@ -27,7 +27,10 @@ export function filmTime(start:number,end:number,u:number){
   if(u<=0)return start
   if(u>=1)return end
   const phase=2*Math.PI*u
-  return mix(start,end,u+(.81*Math.sin(phase)+.035*Math.sin(2*phase))/(2*Math.PI))
+  // Spend more of the low tracking shot on contact and rebound. The
+  // correction vanishes at the peak and both ends of the recorded take.
+  const settle=1.5*Math.max(0,2*u-1)**3*(1-u)
+  return mix(start,end,u+(.81*Math.sin(phase)+.035*Math.sin(2*phase))/(2*Math.PI)+settle)
 }
 export function plan(frames:Sample[],start:number,end:number,at:number,focus:number){
   const near=frames.reduce((a,b)=>Math.abs(a.t-at)<Math.abs(b.t-at)?a:b)
@@ -40,6 +43,7 @@ export function plan(frames:Sample[],start:number,end:number,at:number,focus:num
   const dish=Math.hypot(DISH.x-p[0],DISH.s+p[2])<112
   const landmark=dish?Math.atan2(DISH.x-p[0],DISH.s+p[2]):Math.atan2(-.299,1)
   const airborne=p[11]===0
+  const touchdown=frames.some(f=>f.t>at&&f.t<=end&&f.events.some(([cue,,actor])=>cue==='land'&&!actor))
   const path:{x:number,z:number,u:number,dist:number,importance:number}[]=[]
   for(let i=0,j=0;i<=60;i++){
     const u=i/60,t=filmTime(start,end,u)
@@ -51,10 +55,10 @@ export function plan(frames:Sample[],start:number,end:number,at:number,focus:num
   }
   const choose=(front:boolean)=>{
     let best=-Infinity,azimuth=0
-    const base=front?2.43:.78
+    const base=front?(touchdown?2.22:2.43):.78
     for(const sign of [-1,1]){
       for(let i=0;i<=24;i++){
-        const offset=(front?mix(2.26,2.96,i/24):mix(.025,1.38,i/24))*sign
+        const offset=(front?mix(2.22,2.96,i/24):mix(.025,1.38,i/24))*sign
         const angle=heading-offset
         // A raking sun keeps the tread, pilot and landing gear legible.
         const light=-Math.sin(angle)+.33*Math.cos(angle)
@@ -83,10 +87,15 @@ export function plan(frames:Sample[],start:number,end:number,at:number,focus:num
           weight+=importance
         }
         quality=quality/Math.max(1,weight)+light*(front?.48:.18)-.26*(Math.abs(offset)-base)**2
+        // At axle height a three-quarter view separates the front and
+        // rear hubs. Keep a head-on option if the rival would mask them.
+        if(front&&touchdown)quality-=2.8*(Math.abs(offset)-base)**2
         if(!front&&airborne){
           const separation=Math.acos(clamp(Math.cos(angle-landmark),-1,1))
-          const miss=Math.abs(separation-(dish?.19:.245))
-          quality+=(dish?1.32:.81)*(1-smooth(.035,.38,miss))
+          // A braked rival can sit between the camera and the driver.
+          // Put the dish farther across frame to open up that sight line.
+          const miss=Math.abs(separation-(dish?.31:.245))
+          quality+=(dish?2.6:.81)*(1-smooth(.035,dish?.21:.38,miss))
         }
         if(quality>best){best=quality;azimuth=offset}
       }

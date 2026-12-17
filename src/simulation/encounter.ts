@@ -11,6 +11,15 @@ export type Cue='emerge'|'charge'|'fork'|'clear'|'jump'|'land'|'bump'|'ready'|'h
 export interface Pulse {source:Vector3;end:Vector3;incoming:boolean;hit:boolean;age:number;duration:number;air:boolean}
 export interface Signal {cue:Cue; point?:Vector3; strength?:number; actor?:number}
 const focus=new Vector3(),target=new Vector3(),origin=new Vector3()
+const jolt=new Vector3()
+// Brake fraction, lateral speed (m/s), local angular impulses (N m s)
+// and recovery time (s). The second strike throws the tail out and
+// rolls the body the other way as the outside wheels bite.
+const stagger=[
+  {cut:.29,kick:.56,pitch:495,yaw:1000,roll:600,duration:1.62},
+  {cut:.36,kick:2.6,pitch:765,yaw:2120,roll:-1100,duration:1.78},
+  {cut:.43,kick:2.75,pitch:945,yaw:2530,roll:1370,duration:2.03}
+]
 export const COOLDOWN=.71
 export const WARN=1.16
 
@@ -132,6 +141,7 @@ export class Encounter {
   get nearMissFlash(){return this.skills[0].nearMissFlash}
   get rivalHealth(){return .88**(this.hits+.5*this.airborneHits)}
   get rivalDamage(){return 1-this.rivalHealth}
+  private get staggerLevel(){return this.airborneHits?2:clamp(this.hits-1,0,2)}
   private readonly hazards:ReturnType<typeof hazards>
   private saved?:Checkpoint
   constructor(readonly course:Course,readonly mode:Mode='quick') {
@@ -213,6 +223,10 @@ export class Encounter {
     if(p.ignited)this.cue('boost',p.pos,1,i)
     if(p.cleanLanding){
       stats.perfectLandings++;stats.cleanLandFlash=.74
+      // The first contact already sounded the landing. Give a delayed
+      // axle its own quieter knock at the wheel that caught the ground.
+      const last=p.corners.find(c=>c.impact>1)
+      if(last&&!p.landing)this.cue('bump',last.center,clamp(last.impact*.21,0,.7),i)
       this.cue('perfect_land',p.pos,p.jumpDistance,i)
       this.award(i,'landing')
     }
@@ -289,10 +303,16 @@ export class Encounter {
         }else{
           this.hits++
           if(pulse.air)this.airborneHits++
-          this.stun=pulse.air?2.64:1.62
-          // A brief torque impulse disturbs the sprung body, then the same
-          // tire and suspension model pulls the interceptor back into line.
-          this.rival.body.applyTorqueImpulse({x:138,y:-32,z:174},true)
+          const r=this.rival,hit=stagger[this.staggerLevel]
+          this.stun=pulse.air?2.64:hit.duration
+          // Pitch into the brakes and slew the tail away from the strike.
+          // Unloaded tyres cannot arrest rotation as quickly as planted ones.
+          const side=Math.sign(r.x-pulse.source.x)||1
+          const grip=.34+.66*r.ground/4
+          jolt.set(-hit.pitch,side*hit.yaw,side*hit.roll).multiplyScalar(grip).applyQuaternion(r.q)
+          r.body.applyTorqueImpulse(jolt,true)
+          const kick=side*hit.kick*r.ground/4*clamp(1-side*r.drift*.45)
+          r.pulseBrake(hit.cut*(.5+.5*smooth(5,16,r.speed)),kick)
           this.hitMark=.34;this.timer=this.stun+1.29;this.warning=0
           this.cue('stagger',this.rival.pos,pulse.air?2:1)
           this.award(0,pulse.air?'airHit':'hit')
@@ -305,8 +325,8 @@ export class Encounter {
     const encounter=[78,480,950][this.sector]
     if(p.s>=encounter&&!this.joined) {
       this.joined=true
-      const spawn=this.sector?p.s-7:71
-      if(!r.active)r.reset(line(spawn,2),spawn,23,this.sector?Math.atan2(line(spawn+12,2)-line(spawn,2),12):-.14)
+      const spawn=this.sector?p.s-7:70
+      if(!r.active)r.reset(line(spawn,2),spawn,this.sector?23:27,this.sector?Math.atan2(line(spawn+12,2)-line(spawn,2),12):-.17)
       this.timer=.76
       this.cue('emerge')
     }
@@ -322,7 +342,21 @@ export class Encounter {
     const spacing=(long?14.4:11.6)+Math.sin(this.elapsed*.9)*3.3+crest*4.75+pressure*2.8
     let goal=clamp(p.speed+(spacing-lead)*.83,0,long?23:24.3)
     if(!this.joined)goal=clamp(p.speed+((this.sector===1?6:1)-lead)*.88,0,21.74)
-    if(this.stun>0)goal=Math.min(goal,Math.max(2,p.speed*(long?.59:.32)))
+    // Carry speed off the parallel crest, then tuck in beside the driver
+    // before the first charge.
+    const ambush=!this.sector&&!this.hits?smooth(127,100,r.s):0
+    if(ambush)goal+=(19.2+7.8*smooth(90,71,r.s)-goal)*ambush
+    let motor=1
+    if(this.stun>0){
+      const level=this.staggerLevel
+      // The damaged inverter cuts in and out under load. Let the tyres
+      // find traction again before the AI resumes its closing surge.
+      const sputter=level===2?(.5+.5*Math.cos(this.stun*19))**3:0
+      const recovery=smooth(.48,0,this.stun)
+      motor=1-(.12+.04*level+.75*sputter)*(1-recovery)
+      const pace=.71-.045*level+(.34+.045*level)*smooth(3,-3,lead)+.14*recovery-.09*sputter
+      goal=Math.min(goal,Math.max(2,p.speed*pace))
+    }
     const change=[420,868,1260][this.sector]
     if(long&&this.sector<2){
       if(r.s>change-48)goal=Math.min(goal,Math.max(p.speed*.71,p.speed-(lead+2)*.54))
@@ -330,7 +364,7 @@ export class Encounter {
     const look=clamp(r.speed*.88+5.9,6,25)
     // Enter the saddle squarely. At the outer edge, the landing slope can
     // send a fast buggy into the right leg of the transfer gantry.
-    let deflect=long&&r.s>469&&r.s<523?-1.57*Math.sin((r.s-469)*Math.PI/54):0
+    let deflect=long&&r.s>469&&r.s<523?-1.57*Math.sin((r.s-469)*Math.PI/54):-.7*ambush
     if(long&&Math.abs(lead)<7.1&&Math.abs(r.x-p.x)<5.1&&p.s>580&&p.s<671){
       deflect=(r.x>=p.x?1:-1)*clamp(1-Math.abs(lead)/7.1)*5.5
     }
@@ -340,7 +374,7 @@ export class Encounter {
     }
     const dir=Math.atan2(line(r.s+look,2)+deflect-r.x,look)
     const error=Math.atan2(Math.sin(dir-r.heading),Math.cos(dir-r.heading))
-    const turn=this.sector?clamp(error*2.4-r.yaw*.19-r.drift*.025,-.81,.81):clamp(error*2.45-r.yaw*.35,-.38,.38)
+    const turn=this.sector?clamp(error*2.4-r.yaw*.19-r.drift*.025,-.81,.81):clamp(error*2.45-r.yaw*.35,-.56,.56)
     if(this.sector){
       goal=Math.min(goal,Math.abs(error)>.32?15:22.2)
       if(r.s>485&&r.s<556)goal=Math.min(goal,17.84)
@@ -354,7 +388,7 @@ export class Encounter {
       }
     }
     const rivalDrive={throttle:1,steer:turn,brake:false}
-    r.step(rivalDrive,goal)
+    r.step(rivalDrive,goal,motor)
   }
   private pursuit(){
     const p=this.player,r=this.rival
@@ -363,7 +397,9 @@ export class Encounter {
     if(!clear&&!this.hidden&&this.route==='basin') this.cue('clear')
     this.hidden=!clear
     const gap=r.s-p.s,range=p.pos.distanceTo(r.pos)
-    if(!this.joined||this.stun>0||this.hidden||range>43||gap<-.5||p.s>[410,851,1245][this.sector]) {
+    // Line up the crossing first, then charge over the driver in flight.
+    const liningUp=this.sector===2&&r.s>1042&&r.s<1097
+    if(liningUp||!this.joined||this.stun>0||this.hidden||range>43||gap<-.5||p.s>[410,851,1245][this.sector]) {
       this.warning=0
       this.timer=Math.max(this.timer,.35)
       return

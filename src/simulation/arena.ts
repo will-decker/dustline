@@ -140,8 +140,9 @@ export class Arena {
       if(!pulse.hit||this.shield[j]>0){g.cue('impact',pulse.end,.8);continue}
       this.hits[i]++
       if(pulse.air)this.airborne[i]++
-      // A grounded motor fades out, then ramps back in. Steering, spring
-      // forces and ballistic velocity are never overwritten by a hit.
+      // Both drivers get the same brake bite, with no steering impulse.
+      // A flying target keeps its arc and takes motor drag on touchdown.
+      if(p.ground)p.pulseBrake(.29)
       this.drag[j]=pulse.air?1.26:.94
       this.shield[j]=2.21
       if(i===0){
