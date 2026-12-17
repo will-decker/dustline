@@ -1,17 +1,92 @@
 import RAPIER from '@dimforge/rapier3d-compat'
 import { Ray, Vector3 } from 'three'
 import { Buggy, type Drive } from './buggy'
-import { Course, GRAVITY, STEP, GOAL, FINISH, GATE_HALF, GATE_X, line, clamp, isArena, type Mode } from './course'
-import { Arena } from './arena'
+import { Course, GRAVITY, STEP, GOAL, FINISH, GATE_HALF, GATE_X, line, clamp, isArena, relics, smooth, type Mode } from './course'
+import { Arena, type Side } from './arena'
 
 export type Result='running'|'delivered'|'discharged'|'rollover'|'missed'|'outside'|'won'|'lost'
 export type Path='approach'|'ridge'|'basin'
 export type Cue='emerge'|'charge'|'fork'|'clear'|'jump'|'land'|'bump'|'ready'|'hit'|'stagger'|'impact'|'fire'|'incoming'|'gate'|'end'|'sector'|'steal'|'drop'|'point'|'recover'|'warn'|'protected'
+  |'boost'|'perfect_land'|'near_miss'|'combo'
 export interface Pulse {source:Vector3;end:Vector3;incoming:boolean;hit:boolean;age:number;duration:number;air:boolean}
 export interface Signal {cue:Cue; point?:Vector3; strength?:number; actor?:number}
 const focus=new Vector3(),target=new Vector3(),origin=new Vector3()
 export const COOLDOWN=.71
 export const WARN=1.16
+
+// A pass is scored on the way out. A graze, a recovery, or slowing to a
+// crawl inside the envelope voids the whole approach, including the exit.
+class Pass {
+  private inside=false
+  private clean=false
+  private speed=0
+  readonly peak=new Vector3()
+  reset(){this.inside=this.clean=false;this.speed=0}
+  update(p:Buggy,distance:number,closing:number,contact:boolean){
+    if(distance<5.5){
+      if(!this.inside){
+        this.inside=true;this.clean=closing>=0
+        this.peak.copy(p.pos);this.speed=p.speed
+      }
+      if(contact||p.speed<=12)this.clean=false
+      if(closing>=0){this.peak.copy(p.pos);this.speed=p.speed}
+    }else if(this.inside){
+      const speed=this.clean&&!contact&&p.speed>12?this.speed:0
+      this.reset()
+      return speed
+    }
+    return 0
+  }
+}
+
+// Group major rocks and the dish wreckage by station once, outside the
+// 120 Hz loop. Overlapping pieces of the dish count as a single pass.
+interface Hazard {x:number;s:number;r:number;top:number}
+function hazards(course:Course,mode:Mode){
+  const bands=new Map<number,Hazard[]>()
+  const add=(o:Hazard)=>{
+    const reach=o.r+5.5
+    for(let i=Math.floor((o.s-reach)/32);i<=Math.floor((o.s+reach)/32);i++){
+      if(!bands.has(i))bands.set(i,[])
+      bands.get(i)!.push(o)
+    }
+  }
+  for(const b of course.boulders){
+    if(b.spine||b.r<1.5||mode==='quick'&&b.s>488)continue
+    add({x:b.x,s:b.s,r:b.r*.83,top:course.h(b.x,b.s)+b.r*b.sizeY})
+  }
+  if(mode!=='quick')for(const o of relics)add({...o,top:course.h(o.x,o.s)+o.height})
+  return bands
+}
+
+class Skills {
+  combo=0;comboTimer=0;styleScore=0;hitstop=0
+  perfectLandings=0;nearMisses=0;cleanLandFlash=0;nearMissFlash=0
+  readonly rivalPass=new Pass()
+  readonly rockPass=new Pass()
+  snapshot(){
+    const {combo,comboTimer,styleScore,perfectLandings,nearMisses}=this
+    return {combo,comboTimer,styleScore,perfectLandings,nearMisses}
+  }
+  reset(){
+    this.combo=this.comboTimer=this.styleScore=this.hitstop=0
+    this.perfectLandings=this.nearMisses=this.cleanLandFlash=this.nearMissFlash=0
+    this.rivalPass.reset();this.rockPass.reset()
+  }
+  tick(){
+    this.hitstop=Math.max(0,this.hitstop-STEP)
+    this.cleanLandFlash=Math.max(0,this.cleanLandFlash-STEP)
+    this.nearMissFlash=Math.max(0,this.nearMissFlash-STEP)
+    this.comboTimer=Math.max(0,this.comboTimer-STEP)
+    if(this.comboTimer<1e-9)this.combo=this.comboTimer=0
+  }
+}
+
+interface Checkpoint {
+  time:number;charge:number;hits:number;shots:number;airHits:number;longest:number;dodges:number
+  boostCharge:number;skills:ReturnType<Skills['snapshot']>
+}
+const style={hit:100,airHit:450,landing:300,pass:200,dodge:150,steal:350,delivery:500}
 
 // Positions, timers and the event queue are independent of the camera, audio
 // and scene. The only renderer input used by the simulation is an aim ray.
@@ -38,9 +113,30 @@ export class Encounter {
   readonly arena?:Arena
   readonly goal:number
   sector=0
-  private saved?:{time:number; charge:number;hits:number;shots:number;airHits:number;longest:number}
+  // Cumulative splits and individual sector durations, in simulation seconds.
+  readonly sectorSplits:number[]=[]
+  readonly sectorTimes:number[]=[]
+  readonly bestSplits:number[]=[]
+  readonly skills=[new Skills(),new Skills()]
+  get boostCharge(){return this.player.boostCharge}
+  set boostCharge(value:number){this.player.boostCharge=clamp(value)}
+  get boosting(){return this.player.boosting}
+  get boostSurge(){return this.player.boostSurge}
+  get combo(){return this.skills[0].combo}
+  get comboTimer(){return this.skills[0].comboTimer}
+  get styleScore(){return this.skills[0].styleScore}
+  get hitstop(){return this.skills[0].hitstop}
+  get perfectLandings(){return this.skills[0].perfectLandings}
+  get nearMisses(){return this.skills[0].nearMisses}
+  get cleanLandFlash(){return this.skills[0].cleanLandFlash}
+  get nearMissFlash(){return this.skills[0].nearMissFlash}
+  get rivalHealth(){return .88**(this.hits+.5*this.airborneHits)}
+  get rivalDamage(){return 1-this.rivalHealth}
+  private readonly hazards:ReturnType<typeof hazards>
+  private saved?:Checkpoint
   constructor(readonly course:Course,readonly mode:Mode='quick') {
     this.goal=mode==='chase'?FINISH:GOAL
+    this.hazards=hazards(course,mode)
     this.world.timestep=STEP;this.updateRocks=course.install(this.world,mode)
     this.player=new Buggy(this.world,course,isArena(mode)); this.rival=new Buggy(this.world,course,isArena(mode))
     if(isArena(mode))this.arena=new Arena(this)
@@ -59,27 +155,90 @@ export class Encounter {
     this.hidden=this.joined=this.fork=this.gate=this.flew=false
     this.first=true
     this.sector=start;this.saved=saved
+    this.sectorSplits.length=this.sectorTimes.length=start
+    for(const skills of this.skills)skills.reset()
     if(saved&&start){
       const s=start===1?433:879
       this.player.reset(line(s),s,9,0)
       this.elapsed=saved.time;this.energy=saved.charge;this.hits=saved.hits;this.shots=saved.shots
       this.airborneHits=saved.airHits;this.longest=saved.longest
+      this.boostCharge=saved.boostCharge;this.dodges=saved.dodges
+      Object.assign(this.skills[0],saved.skills)
       this.fork=true;this.flew=true
     }
     this.arena?.reset()
     this.updateRocks?.(this.player,this.rival)
   }
+  private split(){
+    const i=this.sector
+    this.sectorTimes[i]=this.elapsed-(this.sectorSplits[i-1]??0)
+    this.sectorSplits[i]=this.elapsed
+    this.bestSplits[i]=Math.min(this.bestSplits[i]??Infinity,this.elapsed)
+  }
   private checkpoint(index:number){
+    this.split()
     this.sector=index
     this.energy=Math.min(100,this.energy+60)
-    this.saved={time:this.elapsed,charge:this.energy,hits:this.hits,shots:this.shots,airHits:this.airborneHits,longest:this.longest}
+    this.saved={time:this.elapsed,charge:this.energy,hits:this.hits,shots:this.shots,airHits:this.airborneHits,longest:this.longest,
+      boostCharge:this.boostCharge,dodges:this.dodges,skills:this.skills[0].snapshot()}
     this.joined=false;this.first=true;this.stun=this.warning=0
     this.pulses.length=0;this.timer=0;this.hidden=false;this.gate=false
     this.cue('sector',undefined,index)
   }
   cue(cue:Cue,point?:Vector3,strength=1,actor?:number){this.signals.push({cue,point:point?.clone(),strength,actor})}
+  award(i:Side,event:keyof typeof style){
+    const stats=this.skills[i],p=i?this.rival:this.player
+    if(event==='hit'||event==='airHit')p.recharge(event==='hit'?.25:.45)
+    if(event==='airHit'||event==='steal')stats.hitstop=.06
+    if(event==='dodge'&&!i)this.dodges++
+    stats.combo++
+    stats.comboTimer=5.5
+    stats.styleScore+=style[event]*Math.min(8,stats.combo)
+    if(stats.combo>1)this.cue('combo',p.pos,stats.combo,i)
+  }
+  // Only the chassis colliders participate here. Suspension contacts with
+  // the ground are computed separately by the tyre model.
+  private touching(p:Buggy){
+    let touch=false
+    for(let i=0;i<p.body.numColliders()&&!touch;i++){
+      const c=p.body.collider(i)
+      this.world.contactPairsWith(c,other=>{
+        this.world.contactPair(c,other,m=>{if(m.numSolverContacts())touch=true})
+      })
+    }
+    return touch
+  }
+  trackDrive(i:Side){
+    const p=i?this.rival:this.player,r=i?this.player:this.rival,stats=this.skills[i]
+    if(p.ignited)this.cue('boost',p.pos,1,i)
+    if(p.cleanLanding){
+      stats.perfectLandings++;stats.cleanLandFlash=.74
+      this.cue('perfect_land',p.pos,p.jumpDistance,i)
+      this.award(i,'landing')
+    }
+    const gap=r.active?p.pos.distanceTo(r.pos):Infinity
+    let distance=Infinity,closing=0
+    const band=this.hazards.get(Math.floor(p.s/32))
+    if(band)for(const o of band){
+      const x=o.x-p.x,s=o.s-p.s
+      if(Math.abs(x)>o.r+5.5||Math.abs(s)>o.r+5.5)continue
+      const d=Math.hypot(Math.max(0,Math.hypot(x,s)-o.r),Math.max(0,p.pos.y-o.top))
+      if(d<distance){distance=d;closing=x*p.vel.x-s*p.vel.z}
+    }
+    const contact=(distance<5.5||gap<5.5)&&this.touching(p)
+    const approach=(r.x-p.x)*(p.vel.x-r.vel.x)-(r.s-p.s)*(p.vel.z-r.vel.z)
+    const rival=stats.rivalPass.update(p,gap,approach,contact||!r.active)
+    const rock=stats.rockPass.update(p,distance,closing,contact)
+    if(rival||rock){
+      stats.nearMisses++;stats.nearMissFlash=.65
+      p.recharge(.20)
+      this.cue('near_miss',rival?stats.rivalPass.peak:stats.rockPass.peak,rival||rock,i)
+      this.award(i,'pass')
+    }
+  }
   end(state:Result){
     this.state=state
+    if(state==='delivered')this.split()
     this.cue('end')
     this.warning=0
     this.pulses.length=0
@@ -136,6 +295,7 @@ export class Encounter {
           this.rival.body.applyTorqueImpulse({x:138,y:-32,z:174},true)
           this.hitMark=.34;this.timer=this.stun+1.29;this.warning=0
           this.cue('stagger',this.rival.pos,pulse.air?2:1)
+          this.award(0,pulse.air?'airHit':'hit')
         }
       }else this.cue('impact',pulse.end,pulse.incoming?1.25:.78)
     }
@@ -155,7 +315,11 @@ export class Encounter {
     const long=this.mode==='chase'
     const jump=[218,730,1097][this.sector]
     const crest=long?clamp(1-Math.abs(jump-p.s)/81):0
-    const spacing=(long?14.4:11.6)+Math.sin(this.elapsed*.9)*3.3+crest*4.75
+    // React to the audible burst, leaving the familiar line untouched at
+    // normal speeds. Fade the sidestep out before crests and tight gantries.
+    const pressure=long&&p.boosting&&this.joined&&!this.stun
+      ?smooth(29,8,Math.abs(lead))*smooth(11,17,p.speed)*(1-crest):0
+    const spacing=(long?14.4:11.6)+Math.sin(this.elapsed*.9)*3.3+crest*4.75+pressure*2.8
     let goal=clamp(p.speed+(spacing-lead)*.83,0,long?23:24.3)
     if(!this.joined)goal=clamp(p.speed+((this.sector===1?6:1)-lead)*.88,0,21.74)
     if(this.stun>0)goal=Math.min(goal,Math.max(2,p.speed*(long?.59:.32)))
@@ -169,6 +333,10 @@ export class Encounter {
     let deflect=long&&r.s>469&&r.s<523?-1.57*Math.sin((r.s-469)*Math.PI/54):0
     if(long&&Math.abs(lead)<7.1&&Math.abs(r.x-p.x)<5.1&&p.s>580&&p.s<671){
       deflect=(r.x>=p.x?1:-1)*clamp(1-Math.abs(lead)/7.1)*5.5
+    }
+    if(pressure&&r.ground&&r.s<change-58&&(r.s<420||r.s>643)){
+      const side=Math.sign(r.x-p.x)||1
+      deflect+=side*pressure*(.87+.32*Math.sin(this.elapsed*3.2))
     }
     const dir=Math.atan2(line(r.s+look,2)+deflect-r.x,look)
     const error=Math.atan2(Math.sin(dir-r.heading),Math.cos(dir-r.heading))
@@ -205,7 +373,7 @@ export class Encounter {
       if(this.warning===0) {
         const off=Math.hypot(this.prediction.x-p.x,this.prediction.z+p.s)
         const hit=!this.first&&off<1.66
-        if(!hit&&!this.first)this.dodges++
+        if(!hit&&!this.first)this.award(0,'dodge')
         origin.copy(r.pos);origin.y+=1.23
         const duration=clamp(range/97,.09,.36)
         if(hit){target.copy(p.pos).addScaledVector(p.vel,duration);target.y+=.48}
@@ -231,6 +399,8 @@ export class Encounter {
   step(drive:Drive,other?:Drive){
     if(this.state!=='running')return
     this.elapsed+=STEP
+    this.skills[0].tick()
+    if(this.arena)this.skills[1].tick()
     this.timer-=STEP;this.stun=Math.max(0,this.stun-STEP)
     this.cooldown=Math.max(0,this.cooldown-STEP);this.flash=Math.max(0,this.flash-STEP)
     this.hitFlash=Math.max(0,this.hitFlash-STEP);this.hitMark=Math.max(0,this.hitMark-STEP)
@@ -240,6 +410,7 @@ export class Encounter {
     const prevSpeed=p.speed
     p.step(drive);this.advanceAI();this.updateRocks?.(p,r);this.world.step()
     p.sync();if(r.active)r.sync()
+    this.trackDrive(0)
     // A stalled rover can still reverse. Leave room for a standing start,
     // a deliberate stop and a rollover before offering the recovery controls.
     this.blockedFor=drive.throttle>0&&!drive.brake&&p.ground>0&&p.s>3&&Math.hypot(p.vel.x,p.vel.z)<.8

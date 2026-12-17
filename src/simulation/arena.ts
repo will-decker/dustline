@@ -87,7 +87,11 @@ export class Arena {
       const other=this.cars[opponent(i)]
       if(Math.hypot(x-other.x,s-other.s)>9&&!this.g.course.obstacles.some(o=>Math.hypot(x-o.x,s-o.s)<o.r+5))break
     }
+    const charge=p.boostCharge
     p.reset(x,s,2,Math.atan2(-x,CRATER-s))
+    p.boostCharge=charge
+    for(const stats of this.g.skills)stats.rivalPass.reset()
+    this.g.skills[i].rockPass.reset()
     this.anchors[i].drive=0
     this.shield[i]=1.2;this.recovery[i]=5;this.drag[i]=this.blocked[i]=0
     this.g.cue('recover',p.pos,i)
@@ -146,7 +150,11 @@ export class Arena {
       }else{
         g.hitFlash=.39;g.cue('hit',p.pos,pulse.air?2:1)
       }
-      if(this.carrier===j)this.release(j)
+      g.award(i,pulse.air?'airHit':'hit')
+      if(this.carrier===j){
+        g.skills[i].hitstop=.06
+        this.release(j)
+      }
     }
   }
   private release(i:Side){
@@ -194,6 +202,7 @@ export class Arena {
       if(Math.hypot(p.x-gate.x,p.s-gate.s)<GOAL_RADIUS&&p.up.y>.35){
         this.claims=0;this.points[carrier]++;this.lastPoint=carrier;this.gateIndex=1-this.gateIndex
         g.cue('point',p.pos,carrier)
+        g.award(carrier,'delivery')
         this.respawning=2.25;this.carrier=-1;this.center()
         // Extended pickup protection expires before the next cell spawns.
         for(const i of sides)this.shield[i]=Math.min(this.shield[i],this.respawning)
@@ -238,6 +247,7 @@ export class Arena {
       const protection=1.62+.21*clamp(n-3,0,3)+.5*clamp(n-6,0,7)
       this.shield[take]=Math.max(this.shield[take],protection)
       this.carrier=take;v.set(0,0,0);g.cue('steal',c,take)
+      g.award(take,'steal')
     }
   }
   private fireBot(){
@@ -262,6 +272,7 @@ export class Arena {
         ground.x+=err*2.01;ground.z+=1.25*Math.sin(this.fireCount*1.58)
         ray.direction.subVectors(ground,ray.origin).normalize()
         this.fire(1,ray)
+        if(!g.pulses.at(-1)?.hit&&Math.hypot(this.predicted.x-p.x,this.predicted.z+p.s)>1.66)g.award(0,'dodge')
         this.aiClock=2.61+Math.sin(this.fireCount)*.42
       }
     }
@@ -338,6 +349,7 @@ export class Arena {
       if(p.air>0&&p.air<=STEP)g.cue('jump',p.pos,1,i)
       if(p.rolled>.49||p.pos.y< -9||Math.hypot(p.x,p.s-CRATER)>RIM||this.blocked[i]>3.75)this.recover(i,true)
     }
+    for(const i of sides)g.trackDrive(i)
     g.blockedFor=this.blocked[0];g.longest=this.longest[0]
     g.hidden=g.course.occluded(g.player.x,g.player.pos.y+1.13,g.player.s,g.rival.x,g.rival.pos.y+1.13,g.rival.s,this.obstacles)
     this.pulseStep()
