@@ -34,6 +34,7 @@ export const begin:SoundEvent={cue:'begin',strength:1,t:0,side:0,win:false}
 interface Layer {gain:AudioParam;frequency:AudioParam}
 type Voice = 'sine'|'triangle'|'motor'|'strings'
 const EPS=.00001, D=73.4162 // D2
+const CHAIN=5.5 // Encounter's skill combo window
 const note=(steps:number)=>D*2**(steps/12)
 const pattern=[0,12,7,null,0,15,12,7,0,12,7,14,0,null,9,7]
 
@@ -43,12 +44,14 @@ function master(ctx:BaseAudioContext){
   const input=ctx.createBiquadFilter()
   input.type='highpass';input.frequency.value=26;input.Q.value=.1
   const comp=ctx.createDynamicsCompressor()
-  comp.threshold.value=-13;comp.knee.value=8;comp.ratio.value=4
-  comp.attack.value=.004;comp.release.value=.145
+  // Only catch overlapping impacts. A low threshold also adds automatic
+  // make-up gain to the helmet and tread in Web Audio.
+  comp.threshold.value=-6;comp.knee.value=4;comp.ratio.value=3
+  comp.attack.value=.002;comp.release.value=.11
   const safety=ctx.createWaveShaper(),curve=new Float32Array(4097)
   for(let i=0;i<curve.length;i++){
     const x=2*i/(curve.length-1)-1
-    curve[i]=Math.abs(x)<.57?x:Math.sign(x)*(.57+.25*Math.tanh((Math.abs(x)-.57)/.25))
+    curve[i]=Math.abs(x)<.56?x:Math.sign(x)*(.56+.22*Math.tanh((Math.abs(x)-.56)/.22))
   }
   safety.curve=curve
   input.connect(comp).connect(safety).connect(ctx.destination)
@@ -78,42 +81,19 @@ function cabin(ctx:BaseAudioContext){
   return ir
 }
 
-// Modal plate strikes are reused at different rates. A single source per
-// stone keeps a long replay from scheduling thousands of oscillator triplets.
-function pebble(ctx:BaseAudioContext,hz:number){
-  const a=ctx.createBuffer(1,Math.round(ctx.sampleRate*.122),ctx.sampleRate)
-  const out=a.getChannelData(0),rand=randomSequence(Math.round(hz))
-  for(let i=0;i<out.length;i++){
-    const t=i/ctx.sampleRate,p=t*hz*Math.PI*2
-    out[i]=.37*Math.sin(p)*Math.exp(-71*t)+.29*Math.sin(p*2.37)*Math.exp(-106*t)
-      +.19*Math.sin(p*4.16)*Math.exp(-151*t)+(rand()-.5)*1.38*Math.exp(-371*t)
-  }
-  return a
-}
-
-// Twelve revolutions at cruising speed. Each contact patch has its own
-// repeating row of lugs and a much denser, irregular scatter of fine grains.
+// Only the flex of the tyre repeats with wheel rotation. Stones are
+// individual impulses, triggered by suspension and slip in drive().
 function tread(ctx:BaseAudioContext){
   const rate=ctx.sampleRate,rand=randomSequence(81723)
   const texture=ctx.createBuffer(2,Math.round(rate*2.4),rate)
-  const grains=Array.from({length:36},(_,i)=>{
-    const lug=i<12
-    const hz=lug?148+rand()*131:1550+rand()*2870
-    const out=new Float32Array(Math.round(rate*(lug?.023:.002+.006*rand())))
-    for(let j=0;j<out.length;j++){
-      const ring=Math.sin(j*hz*Math.PI*2/rate),envelope=1-j/out.length
-      out[j]=envelope**3*(ring*(lug?1:.18)+(rand()-.5)*(lug?.52:1.62))
-    }
-    return out
-  })
   for(let ch=0;ch<2;ch++){
     const a=texture.getChannelData(ch),lugs=12*13
-    for(let i=0;i<lugs+1270;i++){
-      const lug=i<lugs
-      const start=Math.floor(a.length*(lug?(i+.37*ch+.1*rand())/lugs:rand()))
-      const grain=grains[Math.floor(lug?12*rand():12+24*rand())]
-      const level=lug?.17+.15*rand():.058+.21*rand()**3
-      for(let j=0;j<grain.length;j++)a[(start+j)%a.length]+=level*grain[j]
+    for(let i=0;i<lugs;i++){
+      const start=Math.floor(a.length*(i+.37*ch+.12*rand())/lugs)
+      const level=.17+.15*rand(),hz=148+rand()*131,len=Math.round(rate*.023)
+      for(let j=0;j<len;j++){
+        a[(start+j)%a.length]+=level*(1-j/len)**3*Math.sin(j*hz*Math.PI*2/rate)
+      }
     }
   }
   return texture
@@ -125,8 +105,7 @@ function synthesize(ctx:BaseAudioContext){
   const noise=ctx.createBuffer(1,Math.round(ctx.sampleRate*3.67),ctx.sampleRate)
   const samples=noise.getChannelData(0),rand=randomSequence(14782)
   for(let i=0;i<samples.length;i++)samples[i]=rand()*2-1
-  const stones=[527,764,1103,1523,2187].map(f=>pebble(ctx,f))
-  return {noise,stones,road:tread(ctx),ir:cabin(ctx)}
+  return {noise,road:tread(ctx),ir:cabin(ctx)}
 }
 const buffers=new WeakMap<BaseAudioContext,ReturnType<typeof synthesize>>()
 
@@ -138,17 +117,19 @@ function change(layer:Layer,t:number,hz:number,level:number,decay=.045){
 /** One clock and one signal graph for the driver, saved clips and offline film. */
 class Suit {
   private readonly out:GainNode
+  private readonly bedGain:GainNode
+  private readonly eventBus:GainNode
   private readonly hull:GainNode
+  private readonly contactFX:GainNode
   private readonly room:GainNode
   private readonly pulse:BiquadFilterNode
   private readonly noise:AudioBuffer
-  private readonly stones:AudioBuffer[]
   private readonly motor:PeriodicWave
   private readonly strings:PeriodicWave
   private readonly layers
   private readonly rand=randomSequence(59342)
   private readonly sources:AudioScheduledSourceNode[]=[]
-  private lastTick=0;private lastBeep=0;private lastHeart=0;private lastShock=0;private lastWarn=0
+  private lastBeep=0;private lastHeart=0;private lastShock=0;private lastWarn=0
   private previous?:SoundFrame
   private airborne=false
   private lift=0
@@ -156,26 +137,34 @@ class Suit {
   private beat=-1
   private lastLand=-1
   private tension=0
-  private lastFire=-1
+  private lastFire=-Infinity;private shots=0;private shotMode=0
+  private lastHit=-Infinity;private hits=0
+  private lastPip=-Infinity
 
   constructor(private readonly ctx:BaseAudioContext,dest:AudioNode,t:number){
     const data=buffers.get(ctx)??synthesize(ctx)
     buffers.set(ctx,data)
     this.noise=data.noise
-    this.stones=data.stones
     this.out=ctx.createGain();this.out.connect(dest)
-    this.hull=ctx.createGain();this.hull.connect(this.out)
-    this.room=ctx.createGain();this.room.connect(this.out)
+    // Contact and ducking are independent: a landing can open the contact
+    // path while still making space for the suspension on the event bus.
+    this.bedGain=ctx.createGain();this.bedGain.connect(this.out)
+    this.hull=ctx.createGain();this.hull.connect(this.bedGain)
+    this.eventBus=ctx.createGain();this.eventBus.connect(this.out)
+    this.contactFX=ctx.createGain();this.contactFX.connect(this.eventBus)
+    this.room=ctx.createGain();this.room.connect(this.eventBus)
     const reverb=ctx.createConvolver()
     reverb.normalize=false;reverb.buffer=data.ir
-    this.room.connect(reverb).connect(this.out)
+    this.room.connect(reverb).connect(this.eventBus)
     this.pulse=ctx.createBiquadFilter();this.pulse.type='lowpass'
     this.pulse.frequency.value=225;this.pulse.Q.value=1.3
     this.pulse.connect(this.hull)
     const wave=(partials:number[])=>ctx.createPeriodicWave(new Float32Array(partials.length),new Float32Array(partials))
     this.motor=wave([0,1,.49,.22,.11,.036,.079,.024,.04])
     this.strings=wave([0,1,.38,.27,.14,.09,.065,.037,.022,.015])
-    const loop=(hz:number,type:Voice|'lowpass'|'bandpass',pan=0,q=1,bus:AudioNode=this.out):Layer=>{
+    const mic=ctx.createBiquadFilter()
+    mic.type='lowpass';mic.frequency.value=2210;mic.Q.value=.08;mic.connect(this.out)
+    const loop=(hz:number,type:Voice|'lowpass'|'bandpass',pan=0,q=1,bus:AudioNode=mic):Layer=>{
       const gain=ctx.createGain()
       gain.gain.value=0
       this.link(gain,pan,bus)
@@ -196,16 +185,18 @@ class Suit {
     road.connect(level).connect(this.hull);road.start(t);this.sources.push(road)
     this.layers={
       tread:{gain:level.gain,frequency:road.playbackRate},
-      fan:loop(184,'lowpass',0,.1),breath:loop(541,'bandpass',-.09,2.1),
-      intake:loop(1820,'bandpass',.12,1.1),comm:loop(2020,'bandpass',.29,4),
+      mask:loop(343,'bandpass',-.18,3.2),breath:loop(641,'bandpass',-.09,2.1),
+      intake:loop(1210,'bandpass',.13,5.3),comm:loop(2020,'bandpass',.29,4,this.out),
       chassis:loop(115,'lowpass',0,6.8,this.hull),
-      treadL:loop(366,'bandpass',-.85,1.6,this.hull),treadR:loop(441,'bandpass',.85,1.9,this.hull),
+      treadL:loop(366,'bandpass',-.85,3.2,this.hull),treadR:loop(441,'bandpass',.85,3.6,this.hull),
       skidL:loop(852,'bandpass',-.91,2.2,this.hull),skidR:loop(1350,'bandpass',.91,1.8,this.hull),
       torque:loop(34,'motor',0,1,this.hull),
-      driveL:loop(136,'motor',-.52,1,this.hull),driveR:loop(138,'triangle',.52,1,this.hull),
+      driveL:loop(136,'motor',-.86,1,this.hull),driveR:loop(138,'triangle',.86,1,this.hull),
       inverter:loop(370,'sine',.13,1,this.hull),
-      pedal:loop(D/2,'motor'),fifth:loop(D*1.5,'strings',-.61),octave:loop(D*2,'strings',.61),
-      glassL:loop(D*4,'sine',-.72,1,this.room),glassR:loop(D*6,'sine',.72,1,this.room)
+      seat:loop(39,'sine',0,1,this.hull),
+      pedal:loop(D/2,'motor',0,1,this.hull),
+      fifth:loop(D*1.5,'strings',-.75,1,this.hull),octave:loop(D*2,'strings',.75,1,this.hull),
+      glassL:loop(D*8,'sine',-.72,1,this.room),glassR:loop(D*12,'sine',.72,1,this.room)
     }
   }
 
@@ -252,12 +243,18 @@ class Suit {
     src.start(t,this.rand()*2.9);src.stop(t+dur+.006)
   }
   private ping(t:number,level:number,pan:number,bus:AudioNode=this.hull){
-    const src=this.ctx.createBufferSource(),volume=this.ctx.createGain()
-    src.buffer=this.stones[Math.floor(this.rand()*this.stones.length)]
-    src.playbackRate.value=.89+this.rand()*.24
-    volume.gain.value=level
-    this.link(src.connect(volume),pan,bus)
-    src.start(t)
+    const hz=250*15.2**this.rand(),dur=.031+.107*this.rand()**2,q=1.1+this.rand()*6.8
+    this.grit(t,hz,dur,level*2.1,pan,bus,q,hz*.81,.0007)
+    this.tone(t,hz,hz*.98,dur*.83,level*(.18+.28*this.rand()),pan,bus,'sine',.0009)
+  }
+
+  // setTarget starts from the gain already reached, including on retrigger.
+  // Cancel just the pending release, never the contact gate or event tails.
+  private duck(t:number,release=.3){
+    const g=this.bedGain.gain
+    g.cancelScheduledValues(t)
+    g.setTargetAtTime(.3,t,.0022)
+    g.setTargetAtTime(1,t+.036,release/4.6)
   }
 
   // Gate the entire contact path, including any ringing lugs and stones.
@@ -266,54 +263,69 @@ class Suit {
     if(air===this.airborne)return
     this.airborne=air
     if(air)this.lift=t
-    this.hull.gain.setTargetAtTime(air?0:1,t,air?.003:.0015)
+    // About -26 dB after 9 ms, then silence. The helmet stays live.
+    this.hull.gain.setTargetAtTime(air?0:1,t,air?.003:.021)
+    this.contactFX.gain.setTargetAtTime(air?0:1,t,air?.003:.0015)
   }
 
   private helmet(f:SoundFrame,t:number){
     const s=this.layers,stress=f.critical?1.25:1
-    const phase=(t*.257+Math.sin(t*.79)*.028+.04)*Math.PI*2
-    const inhale=Math.max(0,Math.sin(phase))**1.46
-    const exhale=Math.max(0,-Math.sin(phase))**1.14
-    const depth=stress*(this.airborne?1.21:1)*(1+.047*Math.sin(t*19.1)+.035*Math.sin(t*14))
-    change(s.fan,t,167+f.v*.57,.086)
-    change(s.breath,t,382+363*inhale+54*exhale,(.142*inhale+.105*exhale)*depth,.068)
-    change(s.intake,t,1481+583*inhale,(.027*inhale+.011*exhale)*depth,.092)
-    change(s.comm,t,1827+f.near*389,.006+f.near*.006)
+    // The valve opens quickly, then the flow dies away before the next
+    // breath. The mask and throat resonances lag the intake at the mic.
+    const phase=(t*.249+Math.sin(t*.79)*.027+.058)%1
+    const inhale=phase<.46,u=inhale?phase/.46:(phase-.46)/.54
+    const x=u*(inhale?7.1:4.9),flow=x*Math.exp(1-x)*(1-u*u)
+    const depth=flow*stress*(this.airborne?1.1:.48)*(1+.099*Math.sin(t*19.1)+.071*Math.sin(t*14))
+    change(s.mask,t,387-63*flow,(inhale?.071:.089)*depth,.098)
+    change(s.breath,t,571+(inhale?184:-73)*flow,(inhale?.094:.116)*depth,.059)
+    change(s.intake,t,1164+(inhale?117:48)*flow+18*Math.sin(t*11),(inhale?.196:.16)*depth,.037)
+    change(s.comm,t,1827+f.near*389,.003+f.near*.002)
+    // Let the two faint helmet partials show through between breaths.
+    const glass=this.airborne&&!f.end?1.36-.58*flow:0
+    change(s.glassL,t,D*8-.36+.47*Math.sin(t*.81),glass*.0071,this.airborne?.17:.08)
+    change(s.glassR,t,D*12+.67-.63*Math.sin(t*.68),glass*.0056,this.airborne?.28:.09)
   }
 
   private drive(f:SoundFrame,t:number,speed:number){
     const s=this.layers,prev=this.previous
-    const accel=prev&&f.t>prev.t?clamp((f.v-prev.v)/(f.t-prev.t)/6,-1,1):0
+    const dt=prev?clamp(f.t-prev.t,0,.1):0
+    const accel=prev&&dt?clamp((f.v-prev.v)/dt/6,-1,1):0
     const load=clamp(f.load*.58),slip=clamp(f.slide*.57),shock=clamp(f.shock)
-    const roll=Math.sqrt(f.ground*speed)*(.52+.48*clamp((t-this.lastLand)/.32))
-    const rough=.37+.68*load+.55*shock+.28*slip
-    const torque=.61+.39*load+.23*Math.abs(accel)
+    const support=.73+.27*clamp(f.load)
+    const roll=Math.sqrt(f.ground*speed)*support*(.48+.52*clamp((t-this.lastLand)/.39))
+    const overdrive=clamp((f.v-16.8)/5.5)
+    const rough=.26+.73*load+.63*shock+.31*slip
+    const torque=.46+.59*load+.36*Math.abs(accel)
     const strain=Math.sin(t*8.1)*.43+Math.sin(t*3.7)*.57
-    const hub=33+56*speed+load*1.3+accel*1.2+2.2*slip+strain*.43
-    const whine=roll*(.011+.014*torque+.024*Math.abs(accel))
-    change(s.torque,t,hub,roll*.078*torque,.054)
-    change(s.driveL,t,hub*3.99,whine,.048)
-    change(s.driveR,t,hub*(4.013+.069*slip),whine,.048)
-    change(s.inverter,t,hub*11.98+strain*2.8,roll*(.005+.007*load+.019*Math.max(0,accel)),.042)
+    const hub=33+55*speed+19*overdrive+load*1.3+accel*3.6+2.2*slip+strain*.43
+    const whine=roll*(.004+.014*torque+.008*load+.009*Math.abs(accel)+.018*overdrive)
+    change(s.seat,t,39+overdrive*13,roll*.074*overdrive,.085)
+    change(s.torque,t,hub,roll*.048*torque,.054)
+    change(s.driveL,t,hub*(2.97+.025*load),whine,.048)
+    change(s.driveR,t,hub*(3.035+.055*slip-.023*load),whine,.048)
+    change(s.inverter,t,hub*9.98+strain*2.8,roll*(.003+.003*load+.009*Math.max(0,accel)),.042)
     const drum=roll*rough
-    change(s.chassis,t,72+52*speed+39*load+31*shock,drum*.66,.021)
-    change(s.tread,t,.21+.79*speed+.11*slip,drum*(.29+.27*slip),.024)
-    change(s.treadL,t,223+304*speed+78*load,drum*(.39+.067*Math.sin(t*31)),.017)
-    change(s.treadR,t,268+361*speed+93*load,drum*(.37+.063*Math.sin(t*27)),.017)
+    change(s.chassis,t,72+52*speed+39*load+31*shock,drum*.17,.021)
+    change(s.tread,t,.21+.79*speed+.25*overdrive+.11*slip,drum*(.072+.064*slip),.024)
+    change(s.treadL,t,193+184*speed+78*load,drum*.099,.019)
+    change(s.treadR,t,232+231*speed+93*load,drum*.094,.019)
     const skid=roll*slip**1.45
-    change(s.skidL,t,640+375*speed+171*strain,skid*.39,.024)
-    change(s.skidR,t,900+733*speed-216*strain,skid*.31,.023)
-    if(roll>.16&&t>=this.lastTick){
+    change(s.skidL,t,640+375*speed+171*strain,skid*.118,.024)
+    change(s.skidR,t,900+733*speed-216*strain,skid*.097,.023)
+    // Probability of a cluster in this frame. No fixed-rate emitter on
+    // smooth ground, and a slow display doesn't multiply the event rate.
+    const activity=clamp(f.load-1.14)+slip**1.4+shock*1.5
+    if(roll>.16&&activity>0&&dt>0&&this.rand()<1-Math.exp(-5.4*activity*dt)){
       const pan=(this.rand()-.5)*1.73
-      this.ping(t,(.018+.077*this.rand()**3)*drum+.067*skid,pan)
-      if(slip>.35||this.rand()<.32){
-        this.grit(t,192+this.rand()*156,.091,.33*drum+.58*skid,pan,this.hull,2.1)
+      const count=1+Math.floor(this.rand()**2*(2+activity))
+      for(let i=0;i<count;i++){
+        this.ping(t+i*(.009+.03*this.rand()),(.041+.106*this.rand()**2)*drum/(1+i*.39),pan+.43*(this.rand()-.5))
       }
-      this.lastTick=t+(.035+.105*this.rand())/(.5+.63*speed+1.45*slip)
     }
-    if(shock>.32&&t>this.lastShock&&t-this.lastLand>.26){
-      this.bump(t,.68*shock,this.rand()-.5)
-      this.lastShock=t+.18
+    const flex=prev&&dt?clamp(((f.load-prev.load)/dt-5)/5)*clamp(f.load-1):0
+    if((shock>.32||flex>.24)&&t>this.lastShock&&t-this.lastLand>.36){
+      this.bump(t,Math.max(.68*shock,.51*flex),this.rand()*1.7-.85)
+      this.lastShock=t+.16+.25*this.rand()
     }
   }
 
@@ -324,15 +336,13 @@ class Suit {
     const target=clamp(f.near*.97+(f.warning>0?.56:0))
     const dt=this.previous?clamp(f.t-this.previous.t,0,.1):.033
     this.tension+=(target-this.tension)*(1-Math.exp(-dt*(f.warning>0?9:target>this.tension?3:1.4)))
-    const pedal=.053+.044*speed+.013*tide+.009*height
-    change(s.pedal,t,D*.5+tide*.043,pedal*(air?.32:1),air?.045:.35)
-    change(s.fifth,t,D*1.5-.17+.14*tide,(.028+.016*speed+.011*height)*(air?.23:1),air?.091:.34)
-    change(s.octave,t,D*2+.24-.19*tide,(.022+.013*speed+.015*this.tension)*(air?.23:1),air?.097:.31)
-    change(s.glassL,t,D*4-.36+tide*.23,air?.021:0,air?.41:.18)
-    change(s.glassR,t,D*6+.67-tide*.36,air?.016:0,air?.58:.21)
+    const pedal=.01+.011*speed+.005*tide+.004*height
+    change(s.pedal,t,D*.5+tide*.043,pedal,.35)
+    change(s.fifth,t,D*1.5-.17+.14*tide,.006+.006*speed+.004*height,.34)
+    change(s.octave,t,D*2+.24-.19*tide,.005+.004*speed+.006*this.tension,.31)
     // Eighth notes at 84 bpm, with a softer, slightly detuned octave.
     // Both voices follow the audio clock, even during offline export.
-    this.pulse.frequency.setTargetAtTime(285+881*this.tension,t,.19)
+    this.pulse.frequency.setTargetAtTime(202+413*this.tension,t,.19)
     const beat=Math.floor(t*2.8)
     if(beat===this.beat)return
     this.beat=beat
@@ -340,16 +350,16 @@ class Suit {
     const step=pattern[beat%pattern.length]
     if(step===null)return
     const hz=note(step),accent=this.tension*(beat%4===0?1:beat%2===0?.79:.62)
-    this.tone(t,hz,hz,.55,.292*accent,beat%2?.38:-.38,this.pulse,'strings',.021)
-    this.tone(t+.012,hz*2.004,hz*2.004,.53,.098*accent,beat%2?-.63:.63,this.pulse,'triangle',.016)
+    this.tone(t,hz,hz,.55,.097*accent,beat%2?.53:-.53,this.pulse,'strings',.038)
+    this.tone(t+.012,hz*2.004,hz*2.004,.53,.031*accent,beat%2?-.71:.71,this.pulse,'triangle',.032)
     // Slow counterline above the ostinato. Dorian sixth over the pedal,
     // then a suspended ninth. The same contact gate cuts both on takeoff.
     if(beat%4===0){
       const top=note([15,19,21,26,24,19,15,14][(beat/4)%8])
       for(const side of [-1,1]){
         const pitch=top*(1+side*.0022)
-        this.tone(t,pitch,pitch,4.07,.077*this.tension,side*.77,this.pulse,'strings',.76)
-        this.tone(t+.11,pitch*2,pitch*2,3.14,.042*this.tension,-side*.59,this.pulse,'sine',.68)
+        this.tone(t,pitch,pitch,4.07,.024*this.tension,side*.77,this.pulse,'strings',.76)
+        this.tone(t+.11,pitch*2,pitch*2,3.14,.011*this.tension,-side*.59,this.pulse,'sine',.68)
       }
     }
   }
@@ -368,14 +378,13 @@ class Suit {
     this.previous=f
     if(f.warning>0&&(!this.lastWarn||t>this.lastBeep)){
       const rise=clamp(1-f.warning/1.16),hz=664+rise*331
-      this.tone(t,hz,hz*1.014,.164,.041+rise*.024,f.side,this.room,'triangle')
-      this.tone(t,hz*2,hz*2.019,.076,.012,f.side)
+      this.tone(t,hz,hz*1.014,.142,.023+rise*.012,f.side,this.room,'triangle')
       this.lastBeep=t+.4-.24*rise
     }
     this.lastWarn=f.warning
-    if(f.critical&&t>this.lastHeart){
-      this.tone(t,78,44,.31,.139,0,this.out)
-      this.tone(t+.194,80,47,.27,.086,0,this.out)
+    if(f.critical&&!air&&t>this.lastHeart){
+      this.tone(t,78,44,.31,.11,0,this.hull)
+      this.tone(t+.194,80,47,.27,.07,0,this.hull)
       this.lastHeart=t+.89
     }
   }
@@ -385,58 +394,85 @@ class Suit {
     this.grit(t+.005,2360,.21,.086*level,pan,this.room,1.45,1312)
     this.grit(t+.168,777,.06,.19*level,pan,this.room,1.9)
   }
-  private quindar(t:number,pan:number,level:number){
-    this.radio(t,pan,level)
-    for(const [delay,hz] of [[.012,2525],[.207,2475]]){
-      const pip=this.oscillator('sine'),amp=this.ctx.createGain(),start=t+delay
-      pip.frequency.value=hz
-      amp.gain.setValueAtTime(0,start)
-      amp.gain.linearRampToValueAtTime(.025*level,start+.005)
-      amp.gain.setValueAtTime(.025*level,start+.049)
-      amp.gain.linearRampToValueAtTime(0,start+.062)
-      this.link(pip.connect(amp),pan,this.room)
-      pip.start(start);pip.stop(start+.063)
-    }
+  private pip(t:number,pan:number,level:number,hz=2475){
+    // Several skill signals can describe the same hit. Key the radio once.
+    if(t-this.lastPip<.18)return
+    this.lastPip=t
+    this.tone(t,hz,hz,.078,level,pan,this.eventBus,'sine',.006)
   }
   private bump(t:number,a:number,pan:number){
-    this.tone(t,123,49,.34,a*.24,pan,this.hull)
-    this.grit(t,157,.34,a*.96,pan,this.hull,1.22,85)
-    this.grit(t+.009,916,.14,a*.33,-pan*.55,this.hull,1.7,410)
+    const pitch=.82+.35*this.rand()
+    this.tone(t,123*pitch,49,.34,a*.24,pan,this.contactFX)
+    this.grit(t,157*pitch,.34,a*.96,pan,this.contactFX,1.22,85)
+    this.grit(t+.009,916*pitch,.14,a*.33,-pan*.55,this.contactFX,1.7,410)
   }
   private spray(t:number,a:number,pan:number,bus:AudioNode){
-    for(let i=0;i<16;i++){
-      const u=(i+this.rand())/16
-      this.ping(t+.48*u*u,a*(1-u)*(.064+.17*this.rand()),pan+(this.rand()-.5)*1.71,bus)
+    const n=5+Math.floor(7*this.rand())
+    for(let i=0;i<n;i++){
+      const u=this.rand()
+      this.ping(t+.43*u*u,a*(1-.88*u)*(.092+.22*this.rand()),pan+(this.rand()-.5)*1.71,bus)
     }
   }
-  private land(t:number,a:number,pan:number){
+  private land(t:number,force:number,pan:number){
     if(t-this.lastLand<.12)return
     this.lastLand=t
     this.contact(t,false)
-    this.tone(t,84,42,.71,.32*a,0,this.hull)
-    for(const [dt,p,k] of [[0,-.51,1],[.023,.49,.72],[.068,.57,.89],[.103,-.56,.65]]){
-      this.bump(t+dt,a*k*.69,p+pan*.3)
+    this.duck(t,.38)
+    // Leave room for a simultaneous hydraulic lock on hard landings.
+    const a=force>1?1+(force-1)*.5:force
+    const lead=this.rand()<.5?-1:1,bus=this.contactFX
+    this.tone(t,68,36,.89,.375*a,0,bus,'sine',.012)
+    // One wheel takes the load first. Over the next 75–225 ms the
+    // other dampers compress, then the sprung frame unwinds.
+    let at=t
+    for(const [i,p] of [-.83,.78,.91,-.87].entries()){
+      if(i)at+=.025+.05*this.rand()
+      const k=a*(1-i*.112)*(.84+.24*this.rand()),side=p*lead+pan*.27
+      this.tone(at,70-8*this.rand(),39+8*this.rand(),.43,.32*k,side,bus)
+      this.grit(at,295+168*this.rand(),.28,1.42*k,side,bus,1.45,88)
+      this.grit(at+.004,1580+1050*this.rand(),.088,.71*k,-side*.91,bus,2,526)
     }
-    this.grit(t+.002,2830,.12,.39*a,.44,this.hull,1.6,875)
-    this.grit(t+.041,1750,.42,.47*a,-.31,this.hull,2.4,382)
-    this.tone(t+.072,197,113,.56,.095*a,.32,this.hull,'strings',.024)
-    this.tone(t+.131,278,341,.46,.043*a,-.44,this.hull,'triangle',.029)
-    this.spray(t+.034,a,pan*.33,this.hull)
+    this.tone(t+.067,198,112,.63,.183*a,.81*lead,bus,'strings',.035)
+    this.tone(at+.035,259,327,.42,.085*a,-.84*lead,bus,'triangle',.025)
+    this.grit(at,823,.38,.76*a,.79*lead,bus,3.6,294)
+    this.spray(t+.149,a*1.34,pan*.33,bus)
   }
   private fire(t:number){
-    const pitch=.87+.26*this.rand(),rapid=t-this.lastFire<.9
-    const a=(this.airborne?.64:1)*(rapid?.83:1)
+    this.duck(t,.25)
+    const rapid=t-this.lastFire<.9
+    this.shots=t-this.lastFire<CHAIN?this.shots+1:1
     this.lastFire=t
-    this.grit(t,4320,.071,.52*a,-.47,this.room,1.17,1980)
-    this.tone(t,1710*pitch,2790,.049,.082*a,-.26,this.room,'triangle',.001)
-    this.grit(t+.008,1520*pitch,.184,.86*a,-.22,this.room,.84,396)
-    this.grit(t+.013,2780*pitch,.24,.49*a,.67,this.room,1.57,417)
-    this.tone(t+.009,953*pitch,124,.144,.17*a,.1,this.room,'triangle')
-    this.tone(t+.012,96*pitch,55,.443,.39*a,0,this.out)
-    this.grit(t+.021,228,.34,1.12*a,.13,this.room,1.08,89)
-    this.grit(t+.078,2560*pitch,.35,.22*a,.42,this.room,4.7,781)
-    this.grit(t+.037,816*pitch,.57,.34*a,-.61,this.room,3.1,182,.049)
-    this.ping(t+.076+.048*this.rand(),.102*a,-.37,this.room)
+    // The mount carries the initial recoil. Successive discharges pass
+    // through a different resonant mode, with less slam when unweighted.
+    const step=Math.min(2,this.shots-1)
+    // Build through the three modes, then choose either of the other
+    // two on held fire so the cooldown doesn't become a three-beat loop.
+    const mode=this.shots<=3?step:(this.shotMode+1+Math.floor(2*this.rand()))%3
+    this.shotMode=mode
+    const pitch=(1.12-.1*step)*(.87+.26*this.rand())
+    const side=(mode===1?1:-1)*(.48+.39*this.rand())
+    const tail=.21+step*.098+this.rand()*.19
+    const a=(.87+.115*step)*(this.airborne?(rapid?.068:.104):rapid?.73:1)
+    // In free fall the frame can't carry a rolling bass tail. Alternate
+    // a short latch, a double discharge and a longer winding resonance.
+    const recoil=this.airborne?[.19,.071,.39][mode]:.48
+    const body=mode===0?.135:mode===1?.211:.292
+    this.grit(t,(3910-970*mode)*pitch,.037+.034*this.rand(),.82*a,side,this.room,1.35,1240)
+    this.tone(t+.003,97*pitch,56-step*6,.36+.102*mode,recoil*a,side*.49,this.eventBus)
+    this.grit(t+.009,729*pitch,body,(mode===1?.78:1.18)*a,-side,this.room,1.24,163)
+    if(mode===0){
+      this.tone(t+.004,1530*pitch,326,.087,.138*a,-side,this.room,'triangle',.001)
+      this.grit(t+.088,2510*pitch,.068,.53*a,-side,this.room,3.1,522)
+    }else if(mode===1){
+      this.grit(t+.042,1824*pitch,.128,.86*a,-side,this.room,2.18,473)
+      this.tone(t+.049,326*pitch,144,.211,.26*a,side,this.room,'motor')
+    }else{
+      this.tone(t+.014,491*pitch,108,.27,.28*a,side,this.room,'strings',.013)
+      this.grit(t+.084,1140*pitch,.198,.65*a,-side,this.room,3.1,248)
+    }
+    const at=t+.025+.058*this.rand()
+    this.grit(at,1273*pitch,tail,.62*a,side,this.room,2.2+3*this.rand(),181,.037)
+    this.tone(at+.011,234*pitch,mode===1?384:87,tail,.143*a,-side,this.room,'motor',.029)
   }
   private pass(t:number,side:number){
     // Pan the suit's synthesized threat cue across the helmet.
@@ -448,29 +484,41 @@ class Suit {
     this.tone(t,1344,186,.47,.102,0,p,'triangle',.039)
     this.tone(t+.029,331,65,.36,.152,0,p,'sine',.018)
   }
-  private confirm(t:number,a:number,side:number){
-    const air=a>1
-    this.tone(t,121,49,.44,air?.31:.224,side*.47,this.out)
-    this.grit(t,384,.23,.62,side,this.room,.99,103)
-    if(air)this.quindar(t+.062,side*.36,.88)
-    else this.radio(t+.022,side,.53)
-    for(const [i,n] of (air?[24,31,38]:[12,19]).entries()){
-      const hz=note(n)
-      const at=t+(air?.104+i*.095:.048+i*.077)
-      this.tone(at,hz,hz,air?1.31:.44,air?.072:.05,side*.54,this.room,'sine',air?.035:.012)
-      this.tone(at+.012,hz*2.003,hz*2.003,air?.92:.34,air?.021:.015,-side*.62)
+  private hit(t:number,side:number,air:boolean,received:boolean){
+    this.duck(t,.34)
+    this.hits=t-this.lastHit<CHAIN?this.hits+1:1
+    this.lastHit=t
+    const step=Math.min(2,this.hits-1),pitch=(1.09-.095*step)*(.92+.16*this.rand())
+    const weight=received?1.1:air?.97:.83+.16*step
+    const end=air?36:49-step*5,dur=air?.63:.49+.104*step
+    // A received strike is inside the hull. A confirmed hit travels back
+    // from the target's side, folding down into a deep, wider air-hit tail.
+    this.tone(t,(received?158:air?85:112)*pitch,end,dur,.56*weight,side*.65,this.eventBus)
+    this.grit(t,(received?1640:air?441:810)*pitch,.18+.04*step,.96*weight,side,this.room,1.7,214)
+    this.tone(t+.016,(air?202:354)*pitch,air?67:121,dur*.61,.27*weight,-side,this.room,'motor',.014)
+    this.grit(t+.031,426*pitch,dur*.71,1.27*weight,-side,this.room,1.18,99,.025)
+    if(step||air){
+      const hz=air?62:177*pitch
+      this.tone(t+.048,hz,air?42:83,dur*.77,.32*weight,-side*.86,this.eventBus,'triangle',.024)
     }
+    if(air||step===2){
+      this.grit(t+.104,air?814:1382,dur*.63,.92*weight,side,this.room,3.7,260,.032)
+      this.tone(t+.116,air?133:234,air?92:146,dur*.93,.23*weight,side,this.room,'strings',.059)
+      this.tone(t+.075,air?57:73,air?38:51,air?.51:.82,.221*weight,-side*.56,this.eventBus,'motor',.068)
+    }
+    if(received)this.grit(t+.007,2415*pitch,.17,.55,-.47,this.room,2.8,438)
+    else this.pip(t+.116,side*.55,air?.013:.017,air?2525:2475)
   }
   private resolve(t:number,win:boolean){
     this.radio(t,0,.78)
     if(!win){
       this.tone(t+.08,264,221,.59,.096,.08,this.room,'triangle')
       this.tone(t+.342,197,132,.85,.086,-.08,this.room,'triangle')
-      this.tone(t,90,37,1.22,.21,0,this.out)
+      this.tone(t,90,37,1.22,.21,0,this.eventBus)
       return
     }
     // The low open fifth blooms into a D minor add9, then the high D.
-    this.tone(t,67,D*.5,1.64,.245,0,this.out,'sine',.054)
+    this.tone(t,67,D*.5,1.64,.245,0,this.eventBus,'sine',.054)
     for(const [i,step] of [0,7,12,15,19,26,36].entries()){
       const hz=note(step),start=t+i*.069
       for(const side of [-1,1]){
@@ -488,25 +536,31 @@ class Suit {
   }
 
   event(event:SoundEvent,t:number){
-    const {strength:a,side}=event
-    // Accept optional skill signals without changing the simulation's Cue union.
-    const cue:string=event.cue
+    const {strength:a,side,cue}=event
+    // Rival skill signals carry the other driver's suit feedback.
+    if(event.actor===1&&(cue==='perfect_land'||cue==='near_miss'||cue==='combo'||cue==='boost'))return
     switch(cue){
       case 'begin':
-        this.quindar(t,-.16,.77)
-        this.tone(t+.014,96,51,.49,.157,0,this.out)
+        this.radio(t,-.16,.56)
+        this.pip(t+.012,-.16,.022,2525)
+        this.pip(t+.207,-.16,.022)
+        this.tone(t+.014,96,51,.49,.157,0,this.eventBus)
         this.grit(t+.018,274,.39,.71,.32,this.room,2.2,1092,.036)
         this.tone(t+.046,D*3,D*3,.55,.077,-.25)
         this.tone(t+.143,D*4,D*4,.83,.061,.25)
         break
       case 'emerge':
-        this.radio(t,side,1.25)
-        this.grit(t,413,.63,.45,side,this.room,2.5,1361,.12)
-        for(let j=0;j<2;j++)this.tone(t+.058+j*.201,877,657,.28,.058,side,this.room,'triangle')
+        this.radio(t,side,.52)
+        this.grit(t,413,.63,.33,side,this.room,2.5,1361,.12)
+        this.tone(t+.058,877,657,.24,.028,side,this.room,'triangle')
+        // A one-off low entrance when the interceptor first breaks cover.
+        this.tone(t,53,D/2,1.96,.428,0,this.hull,'sine',.19)
+        this.tone(t+.016,129,D*1.5,1.64,.19,-side,this.hull,'strings',.33)
+        this.tone(t+.075,84,D,1.48,.22,side,this.hull,'motor',.42)
         break
       case 'bump':
         this.bump(t,a,side)
-        if(a>.44)this.spray(t+.033,a*.63,side,this.hull)
+        if(a>.44)this.spray(t+.033,a*.63,side,this.contactFX)
         break
       case 'land':
         if(event.actor===1)this.bump(t,a,side)
@@ -514,42 +568,47 @@ class Suit {
         break
       case 'fire':this.fire(t);break
       case 'incoming':this.pass(t,side);break
-      case 'stagger':this.confirm(t,a,side);break
+      case 'stagger':this.hit(t,side,a>1,false);break
+      case 'hit':this.hit(t,side,a>1,true);break
       case 'impact':{
-        const level=a*(a>=1?1:this.airborne?.31:.54)
-        this.grit(t,624,.39,.79*level,side,this.room,.83,129)
-        this.tone(t,108,41,.58,.29*level,side*.65,this.out)
-        this.spray(t+.062,level,side*.61,this.room)
+        this.duck(t,.23)
+        const level=a*(a>=1?1:this.airborne?.051:.57)
+        const pitch=.74+.48*this.rand()
+        this.grit(t,624*pitch,.21+.21*this.rand(),.98*level,side,this.room,1.44,129)
+        this.tone(t,108*pitch,41,.4+.23*this.rand(),.34*level,side*.65,this.eventBus)
+        if(!this.airborne)this.spray(t+.036,level,side*.61,this.contactFX)
         break
       }
-      case 'hit':
-        this.bump(t,1.12,.3)
-        this.tone(t,160,38,.66,.38,0,this.out)
-        this.tone(t+.04,393,197,.41,.102,-.25,this.room,'triangle')
-        this.grit(t+.012,1637,.237,.425,-.36,this.room,2.1,530)
-        break
       case 'boost':
-        this.grit(t,193,.87,.61,-.18,this.room,1.4,1446,.112)
-        this.tone(t,48,117,.98,.241,0,this.out,'strings',.096)
-        this.tone(t+.06,148,471,.82,.083,.26,this.room,'triangle',.105)
+        this.duck(t,.32)
+        this.grit(t,129,.71,.79,-.38,this.contactFX,2.1,978,.085)
+        this.tone(t,39,67,1.22,.32,0,this.contactFX,'sine',.091)
+        this.tone(t+.024,91,293,1.12,.156,-.53,this.contactFX,'motor',.121)
+        this.tone(t+.052,142,439,1.16,.093,.63,this.contactFX,'triangle',.143)
+        this.tone(t+.089,293,869,1.24,.037,-.74,this.contactFX,'sine',.26)
         break
       case 'perfect_land':
-        this.grit(t,1160,.178,.351,-.23,this.room,2.2,294)
-        this.tone(t+.043,D*4,D*4,.54,.068,-.28)
-        this.tone(t+.138,D*6,D*6,.78,.077,.28)
+        this.tone(t+.113,93,46,.51,.304,.3,this.contactFX,'motor')
+        this.grit(t+.109,1680,.15,.69,-.44,this.contactFX,2.2,294)
+        this.grit(t+.138,773,.19,.84,.51,this.contactFX,1.71,212)
+        this.pip(t+.23,.25,.022,2525)
         break
-      case 'near_miss':
-        this.pass(t,side);this.quindar(t+.21,-side,.73)
-        break
-      case 'combo':
-        for(const [i,step] of [19,24,31].entries()){
-          const hz=note(step+clamp(Math.round(a)-1,0,3)*2)
-          this.tone(t+i*.062,hz,hz,.52,.073,(i-1)*.32)
+      case 'near_miss':{
+        const p=side<0?-.83:.83
+        for(let i=0;i<4;i++){
+          const at=t+i*.039,pan=i%2?-p:p
+          this.tone(at,306-i*36,117,.163,.144-i*.02,pan,this.room,'motor')
+          this.grit(at,640-i*73,.114,.55-i*.07,pan,this.room,1.7,246)
         }
+        this.radio(t+.114,-p,.53)
+        break
+      }
+      case 'combo':
+        this.pip(t+.104,.14,.012,a%2?2525:2475)
         break
       case 'sector':
-        this.radio(t,-.3)
-        this.tone(t,69,43,.94,.16,0,this.out)
+        this.radio(t,-.3,.72)
+        this.tone(t,69,43,.94,.16,0,this.eventBus)
         for(const [i,n] of [D*3,D*4,D*6].entries())this.tone(t+.075*i,n,n+.45,.77,.072)
         break
       case 'steal':
@@ -573,14 +632,15 @@ class Suit {
       case 'recover':this.radio(t,side,.8);break
       case 'gate':
       case 'clear':
-        this.radio(t,-.29,.7)
-        this.tone(t+.03,587,587,.21,.041)
+        this.radio(t,-.29,.26)
+        this.pip(t+.03,-.29,.015)
         break
       case 'end':
       case 'verdict':
         this.resolve(t,event.win)
         if(cue==='end'){
           this.hull.gain.setTargetAtTime(0,t,.13)
+          this.contactFX.gain.setTargetAtTime(0,t,.13)
           for(const layer of Object.values(this.layers))layer.gain.setTargetAtTime(0,t,.27)
           this.stop(t+(event.win?3.11:1.54))
         }
