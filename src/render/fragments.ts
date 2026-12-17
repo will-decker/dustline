@@ -1,5 +1,6 @@
 import * as T from 'three'
 import { type Course, GRAVITY, randomSequence, smooth } from '../simulation/course'
+import { distantShadow, type SunAtlas } from './sun'
 
 const temp=new T.Object3D(), normal=new T.Vector3()
 const count=512
@@ -27,9 +28,26 @@ export class Fragments {
   private live:Chip[]=[]
   private dirty=false
   constructor(scene:T.Scene,kit:T.Group,private course:Course,
-              private onBounce?:(p:T.Vector3,v:T.Vector3,size:number)=>void){
+              private onBounce?:(p:T.Vector3,v:T.Vector3,size:number)=>void,atlas?:SunAtlas){
     const geo=(kit.getObjectByName('Rock7') as T.Mesh).geometry
-    const mat=new T.MeshStandardMaterial({color:0x787574,roughness:.94})
+    const mat=new T.MeshStandardMaterial({color:0x726e6b,roughness:.97})
+    if(atlas)mat.onBeforeCompile=s=>{
+      // The local directional pass already shadows the moving instances.
+      // Keep a clod in the distant dish's umbra outside that camera too.
+      Object.assign(s.uniforms,atlas.uniform)
+      const pos='varying vec3 clodPosition;\n'
+      s.vertexShader=pos+s.vertexShader.replace('#include <project_vertex>',`
+        #include <project_vertex>
+        clodPosition=(instanceMatrix*vec4(transformed,1.)).xyz;
+      `)
+      s.fragmentShader=distantShadow+pos+s.fragmentShader.replace('#include <aomap_fragment>',`
+        #include <aomap_fragment>
+        float key=occludedLight(clodPosition+vec3(0.,.083,0.));
+        reflectedLight.directDiffuse*=key;
+        reflectedLight.directSpecular*=key;
+        reflectedLight.indirectSpecular*=.31;
+      `)
+    }
     const mesh=this.mesh=new T.InstancedMesh(geo,mat,count)
     mesh.instanceMatrix.setUsage(T.DynamicDrawUsage)
     mesh.setColorAt(0,new T.Color())
@@ -64,6 +82,21 @@ export class Fragments {
   kick(p:T.Vector3,t:number,velocity:T.Vector3){
     const b=this.spawn(p,t,.014+.046*this.rng()**2)
     b.v.copy(velocity)
+  }
+  touchdown(p:T.Vector3,t:number,carry:T.Vector3,fan:T.Vector3,across:T.Vector3,power:number,force:number){
+    const rand=this.rng,n=Math.floor(force*(1.8+rand()*2.7)+rand())
+    for(let i=0;i<n;i++){
+      const mass=rand()**2
+      const b=this.spawn(p,t,.015+(.019+.028*force)*mass)
+      b.p.addScaledVector(across,(rand()-.5)*.24).addScaledVector(fan,.08*rand())
+      b.shade.multiplyScalar(.44+.36*rand())
+      b.shape.y*=.63
+      const reach=power*(.61+rand()*.54)*(1.-mass*.42)
+      b.v.set(carry.x,0,carry.z).multiplyScalar(.17+.38*rand())
+        .addScaledVector(fan,reach).addScaledVector(across,reach*(rand()-.5)*.46)
+      b.v.y=.3+reach*(.15+.39*rand())
+      b.spin.multiplyScalar(1.63-.83*mass)
+    }
   }
   spray(p:T.Vector3,t:number,scale:number,carry?:T.Vector3){
     const rand=this.rng
