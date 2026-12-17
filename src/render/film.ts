@@ -32,6 +32,7 @@ export class Film {
   private adaptation:T.WebGLRenderTarget[]
   private reading=0
   private response={value:new T.Vector2()}
+  private evStep={value:1}
   private exposure:{value:T.Texture}
   private initialized=false
   private previous=new T.Matrix4()
@@ -54,6 +55,7 @@ export class Film {
   private impact={value:0}
   private kinetic={value:new T.Vector2()}
   private touchDown=0
+  private boost=0
   private lastAir=0
   private projection={value:1}
   private vignette={value:0}
@@ -152,10 +154,11 @@ export class Film {
       }`)
     // One fragment per frame integrates the road and cab, excluding the
     // black sky above them. Store exposure in stops, never stall for readback.
-    this.meter=pass({source:{value:this.down[3].texture},previous:this.exposure,response:this.response,
+    this.meter=pass({source:{value:this.down[3].texture},previous:this.exposure,response:this.response,evStep:this.evStep,
       sky:{value:depthTexture},sunUV:this.sunlight,size:this.d},`
       uniform sampler2D source,previous,sky;
       uniform vec2 response,size;
+      uniform float evStep;
       uniform vec4 sunUV;
       void main(){
         float average=0.,visibility=0.;
@@ -164,10 +167,13 @@ export class Film {
           average+=texture2D(source,p).a;
         }
         average/=35.;
-        float inShade=1.-smoothstep(-5.65,-3.84,average);
-        float target=inShade*1.37;
-        float old=texture2D(previous,vec2(.5)).r;
-        float ev=mix(old,target,target>old?response.x:response.y);
+        // Filter the requested stop first. A brief pulse crossing the cab
+        // should not close the iris as if the entire road had lit up.
+        vec4 old=texture2D(previous,vec2(.5));
+        float requested=.74*(1.-smoothstep(-5.71,-3.73,average));
+        float target=mix(old.a,requested,min(1.,response.y*2.58));
+        float change=(target-old.r)*(target>old.r?response.x:response.y);
+        float ev=old.r+clamp(change,-evStep,evStep);
         // Resolve visibility over the solar disc once. Every photo tile
         // reuses this full-frame result, including ghosts opposite the sun.
         if(sunUV.w>0.){
@@ -247,23 +253,42 @@ export class Film {
         light+=.41*exp(-blades*2.4-.151*d);
         vec3 streak=vec3(.026,.058,.096)*exp(-abs(p.y)*2.6-abs(p.x)*.025);
         vec3 veil=vec3(.012,.021,.042)/(1.+d*d*.00065);
-        return visible*sunUV.w*(vec3(1.,.904,.764)*light*(1.-smoothstep(36.,81.,d))+rings+streak+veil);
+        return visible*sunUV.w*(vec3(1.,.904,.764)*light*(1.-smoothstep(36.,81.,d))+.76*(rings+streak+veil));
       }
       vec3 shutterSample(vec2 uv,vec4 p,float noise){
-        vec3 c=texture2D(exposed,uv).rgb;
+        vec4 centre=texture2D(exposed,uv);
+        vec3 c=centre.rgb;
         if(focus>.1&&p.w<.11&&p.w>.0004){
-          vec2 r=vec2(1.73*focus)*(1.-smoothstep(.03,.11,p.w))*size;
-          vec3 defocused=texture2D(exposed,uv+r).rgb+texture2D(exposed,uv-r).rgb+
-            texture2D(exposed,uv+r*vec2(-1.,1.)).rgb+texture2D(exposed,uv+r*vec2(1.,-1.)).rgb;
-          return c*.28+defocused*.18;
+          // Fill the aperture, so defocused stays behind the title don't
+          // split into multiple parallel lines.
+          vec2 r=vec2(1.95*focus)*(1.-smoothstep(.03,.11,p.w))*size;
+          vec2 a=vec2(r.x,0.),b=vec2(0.,r.y),d=r*.579,e=vec2(d.x,-d.y);
+          vec3 outer=texture2D(exposed,uv+a).rgb+texture2D(exposed,uv-a).rgb+
+                     texture2D(exposed,uv+b).rgb+texture2D(exposed,uv-b).rgb;
+          vec3 inner=texture2D(exposed,uv+d).rgb+texture2D(exposed,uv-d).rgb+
+                     texture2D(exposed,uv+e).rgb+texture2D(exposed,uv-e).rgb;
+          return c*.16+outer*.093+inner*.117;
         }
-        if(shutter<.01)return c;
-        if(p.w<.012)return c;
+        // Thin distant hardware carries a half-alpha coverage marker.
+        // Resolve the remaining subpixel energy in the MSAA image without
+        // softening adjacent terrain, stencils, cables at eye level or HUD.
+        if(p.w<.05&&centre.a>=.49&&centre.a<.998){
+          vec2 a=.52*size,b=vec2(-a.x,a.y);
+          vec3 neighbours=texture2D(exposed,uv-a).rgb+texture2D(exposed,uv+a).rgb+
+                          texture2D(exposed,uv-b).rgb+texture2D(exposed,uv+b).rgb;
+          c=mix(c,.25*neighbours,.49*(1.-smoothstep(.52,1.,centre.a)));
+        }
+        if(shutter<.01||p.w<.012)return c;
         vec3 world=p.xyz/p.w;
         float da=distance(world,truck),db=distance(world,opponent);
         float nearCar=min(da,db);
         vec4 prev=oldVP*vec4(world,1.);
-        vec2 delta=shutter*(uv-(prev.xy/max(.1,prev.w)*.5+.5))*smoothstep(2.28,3.16,nearCar);
+        float edge=smoothstep(.17,.79,length((uv-.5)*vec2(size.y/size.x,1.)));
+        float road=edge*smoothstep(.018,.096,p.w)*(1.-smoothstep(.35,.68,uv.y));
+        float sweep=.61+road*(.5+.81*kinetic.x);
+        vec2 delta=shutter*sweep*(uv-(prev.xy/max(.1,prev.w)*.5+.5));
+        delta*=smoothstep(2.43,3.12,nearCar)*smoothstep(.39,.98,centre.a);
+        bool rotating=false;
         // Follow each spinning cleat through the shutter interval. Use
         // the true wheel transform from the previous draw, which also
         // accounts for steering, suspension travel and replay time scale.
@@ -278,12 +303,15 @@ export class Film {
             vec4 last=wheelMotion[j]*vec4(world,1.);
             vec2 v=(uv-(last.xy/max(.1,last.w)*.5+.5))*shutter;
             // A shorter exposure keeps the shape of the tread visible.
-            if(dot(v,v)<.016)delta=.61*v;
+            if(dot(v,v)<.016){
+              delta=.42*v;
+              rotating=true;
+            }
           }
         }
         float px=length(delta/size);
         if(px<.52)return c;
-        delta*=min(1.,.015/(px*size.y));
+        delta*=min(1.,(.012+.012*road*kinetic.x)/(px*size.y));
         // Mirrored pairs keep the shutter centred. The depth test keeps
         // bright road texels out of dark rotating cleats and vice versa.
         vec3 acc=c;
@@ -295,7 +323,9 @@ export class Film {
             vec2 at=uv+delta*u*float(side);
             float q=reconstruct(at).w;
             float weight=w*(1.-smoothstep(.029,.13,abs(q-p.w)/p.w));
-            acc+=texture2D(exposed,at).rgb*weight;
+            vec4 tap=texture2D(exposed,at);
+            weight*=rotating?1.-smoothstep(.1,.63,tap.a):smoothstep(.25,.83,tap.a);
+            acc+=tap.rgb*weight;
             sum+=weight;
           }
           noise=fract(noise+.618034)-.5;
@@ -323,30 +353,34 @@ export class Film {
           vec2 rb=vec2(texture2D(exposed,uv+split).r,texture2D(exposed,uv-split).b);
           // Apply only the colour displacement. Mixing the sharp source
           // into two blurred channels would leave green grit on fast ground.
-          vec2 residual=rb-texture2D(exposed,uv).rb;
-          x.rb+=.31*clamp(residual,-x.rb,x.rb+.05);
+          vec4 raw=texture2D(exposed,uv);
+          vec2 residual=rb-raw.rb;
+          x.rb+=.25*clamp(residual,-x.rb,x.rb+.05)*smoothstep(.35,.98,raw.a);
         }
         x*=localShade(uv,worldPoint,pixel);
         vec2 reading=texture2D(exposureMap,vec2(.5)).rg;
         float ev=reading.r*adapt;
         vec2 scatterUV=uv/(size*2.*vec2(textureSize(scatter,0)));
         vec3 bloom=texture2D(scatter,scatterUV).rgb;
-        x+=bloom*(.237+.061*ev)+aperture(frame,reading.g);
+        x+=bloom*(.18+.035*ev)+aperture(frame,reading.g);
         x*=mix(1.035,.55+vignette,smoothstep(.018,.48,r2));
-        x*=mix(vec3(.939,1.,1.09),vec3(1.052,1.024,.987),smoothstep(.04,.39,dot(x,vec3(.23,.63,.14))));
-        x*=exp2(ev);
-        x+=vec3(.48,.039,.006)*impact*smoothstep(.067,.53,r2);
-        // Increase contrast around middle grey in scene space. AgX's
-        // shoulder compresses bright emitters into a near-white core.
         const vec3 y=vec3(.2126,.7152,.0722);
+        float sceneY=dot(x,y);
+        x*=mix(vec3(.936,1.008,1.066),vec3(1.026,1.023,.984),smoothstep(.04,.39,sceneY));
+        // Protect the ridges beyond the shadow boundary while the meter
+        // still favours the dark foreground. No screen-space exposure mask.
+        x*=exp2(ev*(1.-.76*smoothstep(.032,.29,sceneY)));
+        x+=vec3(.48,.039,.006)*impact*smoothstep(.067,.53,r2);
+        // A gentler toe retains the cool reflected light. Compress high
+        // scene luminance before AgX, keeping the specular hue intact.
         float lum=dot(x,y);
-        x*=1.11*pow(clamp(lum/.18,.04,4.5),.34);
-        x=mix(x,vec3(dot(x,y)),.46*smoothstep(2.6,11.,lum));
+        x*=1.012*pow(clamp((lum+.016)/.196,.086,4.48),.324)/(1.+.072*max(0.,lum-.44));
+        x=mix(x,vec3(dot(x,y)),.38*smoothstep(2.6,11.,lum));
         #ifdef TONE_MAPPING
           x=AgXToneMapping(x);
         #endif
         float l=dot(x,y);
-        x=mix(vec3(l),x,1.+.31*(1.-smoothstep(.47,.93,l)));
+        x=mix(vec3(l),x,1.+.24*(1.-smoothstep(.43,.93,l)));
         gl_FragColor=vec4(max(vec3(0.),x),1.);
         #include <colorspace_fragment>
         gl_FragColor.rgb+=n*(.004+.018*smoothstep(.001,.16,l))*(1.-smoothstep(.65,1.,l));
@@ -365,7 +399,7 @@ export class Film {
     this.d.value.set(1/w,1/h)
     this.initialized=false
   }
-  reset(){this.initialized=false;this.touchDown=this.lastAir=0}
+  reset(){this.initialized=false;this.touchDown=this.lastAir=this.boost=0}
   private optics(dt:number,tile:boolean){
     const renderer=this.renderer
     renderer.setRenderTarget(this.down[0]);this.bright.render(renderer)
@@ -379,8 +413,13 @@ export class Film {
     if(!tile){
       // Dilate slowly in the shadow, contract quickly on return to sunlight.
       // Cuts and still frames start with a deterministic meter reading.
-      if(this.initialized&&dt>0)this.response.value.set(damp(0,1,2.05,dt),damp(0,1,5.9,dt))
-      else this.response.value.set(1,1)
+      if(this.initialized&&dt>0){
+        this.response.value.set(damp(0,1,1.53,dt),damp(0,1,3.18,dt))
+        this.evStep.value=Math.min(.095,dt*1.17)
+      }else{
+        this.response.value.set(1,1)
+        this.evStep.value=1
+      }
       this.reading=1-this.reading
       const next=this.adaptation[this.reading]
       renderer.setRenderTarget(next);this.meter.render(renderer)
@@ -474,7 +513,11 @@ export class Film {
     this.clipToWorld.value.copy(this.current).invert()
     this.previousClip.value.copy(this.previous)
     this.previous.copy(this.current)
-    this.motion.value=this.initialized && dt>0 && !hero && !tile && !this.reduced ? clamp(.0085/dt,0,.92):0
+    const moving=this.initialized&&dt>0&&!hero&&!tile&&!this.reduced
+    const speed=Math.abs(car.speed)
+    this.boost=moving?damp(this.boost,game.boosting?1:0,7.6,dt):0
+    const shutter=.0053+.0036*smooth(8,17,speed)+.0018*this.boost
+    this.motion.value=moving?clamp(shutter/dt,0,.92):0
     this.projection.value=f[5]
     this.focus.value=hero?1.:smooth(1.1,2.68,game.outro)*.62
     this.vignette.value=hero?-.087:.044
@@ -489,7 +532,8 @@ export class Film {
         const landed=this.lastAir>.32&&car.ground>0
         this.touchDown=Math.max(0,this.touchDown-dt*3.35,
           landed?smooth(.44,2.55,this.lastAir)*.77:0,smooth(.34,.96,car.shock)*.51)
-        this.kinetic.value.set(smooth(11,20,Math.abs(car.speed)),Math.max(this.touchDown,this.impact.value))
+        const rush=smooth(12,21.8,speed)
+        this.kinetic.value.set(rush+(1.-rush)*this.boost*.82,Math.max(this.touchDown,this.impact.value))
       }else this.touchDown=0
       this.lastAir=car.air
     }
