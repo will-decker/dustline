@@ -85,7 +85,7 @@ export class Cockpit {
   private lastSpeed=0
   private active=false
   private still=false
-  constructor(hero:T.Group,renderer:T.WebGLRenderer,private dustViewport={value:0}){
+  constructor(hero:T.Group,renderer:T.WebGLRenderer,private dustViewport={value:0},private panelLight=new T.Vector4()){
     if(!renderer.extensions.has('EXT_color_buffer_float'))this.reflection.texture.type=T.UnsignedByteType
     this.surface.width=834;this.surface.height=267
     this.ctx.scale(1.5,1.5)
@@ -111,6 +111,7 @@ export class Cockpit {
   }
   reset(){
     this.lastMirror=this.lastDial=-1
+    this.panelLight.w=0
     this.lean=this.tilt=this.swing=this.glance=this.glanceTarget=this.mirrorYaw=this.reach=this.lastSpeed=0
     this.brace.reset();this.heave.reset();this.surge.reset();this.headRoll.reset()
     for(const spring of this.wrists)spring.reset()
@@ -238,6 +239,13 @@ export class Cockpit {
     for(let j=0;j<178;j+=4)c.fillRect(0,j,556,1)
     this.lcd.needsUpdate=true
   }
+  // Attach the soft return to the instrument glass, independent of the
+  // moving eye. No point-light draw or mirror-specific light is needed.
+  private lightPanel(g:Encounter){
+    const p=g.player
+    local.copy(this.display.position).applyQuaternion(p.q).add(p.pos)
+    this.panelLight.set(local.x,local.y,local.z,this.airborne?1.12:1)
+  }
   private reflect(g:Encounter,renderer:T.WebGLRenderer,scene:T.Scene){
     const p=g.player,cam=this.rear
     cam.position.copy(p.pos).add(local.set(0,1.5,.25).applyQuaternion(p.q))
@@ -265,6 +273,7 @@ export class Cockpit {
     if(g.elapsed===this.lastDial)return
     angles.setFromQuaternion(g.player.q,'YXZ')
     this.draw(g,angles.x,angles.z)
+    this.lightPanel(g)
     this.reflect(g,renderer,scene)
     this.lastDial=g.elapsed
   }
@@ -375,6 +384,7 @@ export class Cockpit {
     if(first||this.airborne!==(p.air>.1)||t<this.lastDial||t-this.lastDial>=.046){
       this.draw(g,pitch,bank,reduced);this.lastDial=t
     }
+    this.lightPanel(g)
     if(this.lastMirror<0||t<this.lastMirror||t-this.lastMirror>=(scale<1?.09:1/24)){
       this.reflect(g,renderer,scene);this.lastMirror=t
     }
