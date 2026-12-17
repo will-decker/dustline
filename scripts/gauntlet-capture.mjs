@@ -15,6 +15,8 @@ const outDir = args[1] || '.cache/gauntlet/latest'
 const quickOnly = args.includes('--stills-only')
 const includeCockpitVideo = args.includes('--cockpit-video')
 const showcaseBoost = args.includes('--boost-showcase')
+const actionOpen = args.includes('--action-open')
+const cleanHud = args.includes('--clean')
 
 const width = 1280
 const height = 720
@@ -59,9 +61,9 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
   const rawPcm = join(outDir, `_tmp_${clipName}.pcm`)
   const finalVideo = join(outDir, `${clipName}.mp4`)
 
-  await waitReady(`${base}?test&mode=${mode}`)
+  await waitReady(`${base}?test&mode=${mode}${cleanHud ? '&clean' : ''}`)
   const totalFrames = Math.round(durationSec * fps)
-  const introFrames = startS > 0 ? 0 : Math.round(fps * 1.2)
+  const introFrames = startS > 0 ? 0 : Math.round(fps * (actionOpen ? 0.15 : 1.2))
 
   const ff = spawn(
     'ffmpeg',
@@ -125,10 +127,17 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
     const desc = await page.evaluate(
       ({ n, r, allowShoot, useBoost }) => {
         const d0 = window.describe(r)
+        const targetOnScreen =
+          Array.isArray(d0.target) &&
+          d0.target[0] > 70 &&
+          d0.target[0] < 1210 &&
+          d0.target[1] > 40 &&
+          d0.target[1] < 690
         const wantFire =
           allowShoot &&
           d0.visible &&
           d0.active &&
+          targetOnScreen &&
           d0.s > 95 &&
           (d0.air > 0.12 || d0.warning > 0.1 || (d0.s > 720 && d0.s < 810))
         const wantBoost =

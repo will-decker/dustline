@@ -24,6 +24,7 @@ const refPath = resolve(opts.ref || '')
 const blindDir = resolve(opts.out || '.cache/gauntlet/blind')
 const keyDir = resolve(opts.keyDir || '.cache/gauntlet/orchestrator_keys')
 const pairId = opts.id || `pair_${Date.now()}`
+const maxDuration = opts.duration || '19'
 const isVideo = /\.(mp4|webm|mov|mkv)$/i.test(oursPath)
 
 await mkdir(blindDir, { recursive: true })
@@ -46,7 +47,7 @@ function normalize(src, dst) {
       [
         '-y', '-loglevel', 'error',
         '-i', src,
-        '-t', '16',
+        '-t', maxDuration,
         '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p',
         '-map_metadata', '-1',
         '-c:v', 'libx264', '-preset', 'fast', '-crf', '19',
