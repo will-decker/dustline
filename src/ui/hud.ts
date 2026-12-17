@@ -4,7 +4,7 @@ import { COOLDOWN, WARN, type Encounter, type Signal } from '../simulation/encou
 import { accent as orange } from '../palette'
 import { ARENA_COOLDOWN, SHOOT_RANGE } from '../simulation/arena'
 import { clamp, CRATER, DISH, RIM, wrecks, smooth } from '../simulation/course'
-const paper='#fffefa',mist='#e0e5e9',ice='#8bf3ff'
+const paper='#fffefa',mist='#e0e5e9',ice='#8bf3ff',amber='#ffb153',red='#ff6344'
 const mono='"IBM Plex Mono",monospace'
 const speedFont='"Barlow Condensed",sans-serif'
 const object=new Vector3()
@@ -27,7 +27,18 @@ export class Hud{
   private until=0
   private color=paper
   private wash!:CanvasGradient
+  private lens!:CanvasGradient
+  private contactAt=-1
+  private contactForce=0
+  private skill=''
+  private skillUntil=0
+  private comboAt=-1
+  private split=''
+  private splitUntil=0
+  private splitColor=ice
+  private best:number[]=[]
   private retreat=false
+  private controlsTop=0
   countdown=0
   ping=0
   constructor(readonly canvas:HTMLCanvasElement,readonly touch:boolean){
@@ -35,6 +46,7 @@ export class Hud{
     this.resize()
   }
   resize(){
+    this.controlsTop=0
     const dpr=Math.min(2,devicePixelRatio,Math.sqrt(2600000/(innerWidth*innerHeight)))
     const width=this.canvas.width=Math.round(innerWidth*dpr),height=this.canvas.height=Math.round(innerHeight*dpr)
     this.scale=dpr*clamp(Math.min(innerWidth/1240,innerHeight/810),.78,1.92)
@@ -43,26 +55,92 @@ export class Hud{
     const g=this.wash=c.createLinearGradient(0,0,0,this.h)
     g.addColorStop(0,'rgba(2,4,6,.57)');g.addColorStop(.168,'rgba(2,4,6,0)')
     g.addColorStop(.753,'rgba(2,4,6,0)');g.addColorStop(1,'rgba(1,2,5,.72)')
+    const lens=this.lens=c.createRadialGradient(.5,.5,.36,.5,.5,.71)
+    lens.addColorStop(0,'#b57e3200');lens.addColorStop(.37,'#ba852709')
+    lens.addColorStop(.65,'#83521720');lens.addColorStop(1,'#100b07a8')
   }
-  clear(){this.until=0;this.flash='';this.retreat=false}
+  clear(g:Encounter){
+    this.until=this.skillUntil=this.splitUntil=this.contactForce=0
+    this.flash=this.skill=this.split='';this.retreat=false
+    this.contactAt=this.comboAt=-1
+    // split() has already updated the record by the time its event arrives.
+    // Keep the previous cumulative marks, including across a trip to the menu.
+    if(g.mode==='chase')g.bestSplits.forEach((v,i)=>this.best[i]=Math.min(this.best[i]??Infinity,v))
+  }
   event(e:Signal,g:Encounter){
     const show=(s:string,duration:number,tint=paper)=>{this.flash=s;this.until=g.elapsed+duration;this.color=tint}
+    const skill=(s:string,duration=1.6)=>{this.skill=s;this.skillUntil=g.elapsed+duration}
     if(e.actor===1)return
     switch(e.cue){
-      case 'sector':show('Checkpoint   /   '+g.energy+'% charge',2.1,ice);break
+      case 'sector':{
+        const i=g.sector-1,stamp=g.sectorSplits[i],prior=this.best[i]
+        const delta=stamp-(prior??stamp)
+        const record=prior===undefined?chrono(stamp):(delta<0?'−':'+')+Math.abs(delta).toFixed(2)+'s'
+        this.split='SPLIT 0'+g.sector+'  '+record
+        this.splitUntil=g.elapsed+3.2;this.splitColor=delta>0?amber:ice
+        this.best[i]=Math.min(prior??Infinity,g.bestSplits[i])
+        show('Checkpoint   /   '+g.energy+'% charge',1.86,ice);break
+      }
+      case 'boost':if(this.skillUntil<=g.elapsed)skill('OVERDRIVE',.78);break
+      case 'perfect_land':skill(g.mode==='private'?'CLEAN LANDING':'CLEAN LANDING · SURGE',2.05);break
+      case 'near_miss':skill(g.mode==='private'?'NEAR MISS':'NEAR MISS · +BOOST');break
+      case 'combo':this.comboAt=g.elapsed;break
       case 'steal':show(e.strength?'Rival has the cell':'Cell secured',1.33,e.strength?'#ff805c':ice);break
       case 'drop':show(e.strength?'Cell loose  /  Go!':'Cell lost',1.27,e.strength?ice:'#ff805c');break
       case 'recover':if(!e.strength)show('Rover recovered',1.25);break
       case 'point':show(e.strength?'Rival scores':'Delivered',1.82,e.strength?'#ff805c':ice);break
       case 'emerge':show(g.sector?'Interceptor rejoining':'Interceptor on the right',1.81,orange);break
-      case 'stagger':show((e.strength??0)>1?'Air hit  /  Rival slowed':'Rival slowed',1.36,ice);break
+      case 'stagger':
+        if((e.strength??0)>1)skill(g.mode==='private'?'AIR HIT':'AIR HIT · +BOOST',1.85)
+        else show('Rival slowed',1.15,ice)
+        break
       case 'clear':show('Contact lost',1.49,ice);break
       case 'hit':show(g.arena?'Motor slowed':g.energy<=20?'Cell critical':'Cell hit   −20%',1.16,orange);break
       case 'land':
+        this.contactAt=g.elapsed;this.contactForce=clamp((e.strength??0)-.46)
         if(g.player.lastFlight>.76&&g.player.jumpDistance>7&&g.player.landing>.15)
           show(Math.round(g.player.jumpDistance)+' m jump    /    '+g.player.lastFlight.toFixed(2)+' s',1.45)
         break
     }
+  }
+  private visor(t:number,reduced:boolean){
+    const {ctx:c,w,h}=this
+    c.save();c.scale(w,h)
+    c.fillStyle=this.lens;c.fillRect(0,0,1,1)
+    // An open, shallow helmet aperture. Keep the central field untinted,
+    // and draw instruments and navigation marks on top of the optics.
+    for(let i=0;i<2;i++){
+      if(i){c.translate(0,1);c.scale(1,-1)}
+      c.beginPath();c.moveTo(0,.093)
+      c.bezierCurveTo(.045,.006,.219,.006,.5,.006)
+      c.bezierCurveTo(.781,.006,.955,.006,1,.093)
+      c.strokeStyle='#ecb96354';c.lineWidth=1.3/h;c.stroke()
+      c.lineTo(1,0);c.lineTo(0,0);c.closePath();c.fillStyle='#040508e3';c.fill()
+    }
+    c.restore()
+    const age=t-this.contactAt
+    if(reduced||!this.contactForce||age<0||age>.46)return
+    c.save()
+    for(let i=0;i<28;i++){
+      const x=w*(.012+(i*47%99)*.00176),y=h*(.11+(i*73%89)*.0086)
+      c.globalAlpha=this.contactForce*(1-age/.46)*(.42+.36*Math.sin(i*17+age*23))
+      c.fillStyle=i%3?'#ffe5bb':'#fffcf6'
+      c.beginPath();c.arc(i%2?x:w-x,y-8*age,.6+i%5*.24,0,TAU);c.fill()
+    }
+    c.restore()
+  }
+  private speedLines(t:number,speed:number){
+    const {ctx:c,w,h}=this
+    c.save();c.lineWidth=1.17;c.strokeStyle='#d6f9ff'
+    for(const side of [-1,1])for(let i=0;i<10;i++){
+      const u=(t*(1.78+i%3*.32)+i*.618+side*.21+1)%1
+      const x=side*w*(.407+.10*u),y=h*((i+.32)/10-.5)*(.87+u*.16)
+      const reach=.022+(i%4)*.011
+      c.globalAlpha=(.085+.17*speed)*Math.sin(u*Math.PI)
+      c.beginPath();c.moveTo(w*.5+x,h*.45+y)
+      c.lineTo(w*.5+x*(1+reach),h*.45+y*(1+reach));c.stroke()
+    }
+    c.restore()
   }
   draw(g:Encounter,st:Stage,aim:Vector2,locked:boolean,freeAim:boolean){
     const {w,h,ctx:c}=this
@@ -84,6 +162,8 @@ export class Hud{
     }
     c.clearRect(0,0,w,h)
     c.fillStyle=this.wash;c.fillRect(0,0,w,h)
+    if(st.seated)this.visor(t,st.film.reduced)
+    if(g.boosting&&!st.film.reduced)this.speedLines(t,smooth(9,22,p.speed))
     c.shadowColor='#000c';c.shadowBlur=3.7*this.scale;c.shadowOffsetY=this.scale
     const arena=g.arena,xRight=w-margin-(compact?50:62)
     const dest=st.set.gate
@@ -212,22 +292,37 @@ export class Hud{
         c.restore()
         if(this.ping>0&&!compact)text(this.ping+' MS',cx,cy+radius+15,10,mist,'center')
       }
-      if(arena.shield[0]>.02)text('SHIELD   '+shieldTime(arena.shield[0])+' S',margin,y+42+(this.until>t?22:0),12,ice)
     }
     const speed=Math.round(Math.hypot(p.vel.x,p.vel.z)*3.6)
-    const y0=h-(this.touch?125:52)
-    if(st.seated&&!compact){
-      if(!arena)text(chrono(t),w-margin,y0+7,16,paper,'right')
-    }else if(!this.touch || !compact){
+    // Read the actual control row once after layout. In portrait, the
+    // extra buttons sit above a separate strip reserved for guidance.
+    if(this.touch&&!this.controlsTop)this.controlsTop=document.getElementById('touch')!.getBoundingClientRect().top*h/innerHeight
+    const y0=this.touch?this.controlsTop-(w<=h?51:33):h-44
+    if(!st.seated||compact){
+      const small=compact||this.touch&&h<550
+      const hasBoost=g.mode!=='private'
       const v=(p.speed<-.37?'−':'')+String(speed).padStart(2,'0')
-      text(v,margin-1,y0-9,53,paper,'left',speedFont,700)
-      text('KM/H',margin+9+c.measureText(v).width,y0+2,12,mist)
-      if(!compact){
-        c.fillStyle='#ffffff51';c.fillRect(margin,y0+23,127,2)
-        c.fillStyle=paper;c.fillRect(margin,y0+22,clamp(speed/60)*127,3)
-        if(!arena)text(chrono(t),w-margin,y0+7,16,paper,'right')
+      const baseline=y0-(hasBoost?small?36:44:4)
+      text(v,margin-1,baseline,small?36:54,paper,'left',speedFont,700)
+      text('KM/H',margin+8+c.measureText(v).width,baseline+(small?6:10),small?10:12,mist)
+      if(hasBoost){
+        const ready=g.boostCharge>.05,active=g.boosting
+        const tint=active?paper:ready?ice:mist
+        const width=small?105:170,bar=y0-9
+        c.save()
+        c.fillStyle='#071117ae';c.fillRect(margin-1,bar-1,width+2,7)
+        c.fillStyle='#bbd1db47';c.fillRect(margin,bar,width,5)
+        if(ready){c.shadowColor=active?'#affbff':'#51eaff88';c.shadowBlur=(active?9:4)*this.scale}
+        c.shadowOffsetY=0;c.fillStyle=tint;c.fillRect(margin,bar,width*g.boostCharge,5)
+        c.shadowBlur=0;c.fillStyle='#071723c2'
+        for(let i=1;i<5;i++)c.fillRect(margin+width*i/5,bar,1.6,5)
+        c.restore()
+        const legend=this.touch?'BOOST':active||!ready?'OVERDRIVE':'[SHIFT] OVERDRIVE'
+        text(legend,margin,y0+11,small?10:12,tint)
+        if(!small||this.touch)text(Math.round(g.boostCharge*100)+'%',margin+width,y0+11,small?10:12,tint,'right')
       }
     }
+    if(!arena&&(!this.touch||!compact))text(chrono(t),w-margin,y0+2,16,paper,'right')
     const screenR=object.copy(r.pos)
     screenR.y+=.56;screenR.project(st.camera)
     const ex=(screenR.x+.0)*w*.5+w*.5,ey=(1-screenR.y)*h*.5
@@ -262,7 +357,23 @@ export class Hud{
         else if(warning)text('PULSE',clamp(ex,29,w-29),Math.max(14,markY-20),12,paper,'center')
       }
     }
-    const mid=w*.5,base=st.seated&&h>500&&!this.touch?h*.938:h-(this.touch?108:47)
+    // The angle is measured in the live camera basis, including glances,
+    // reverse view and hazards behind the driver. It is independent of aim.
+    if(r.active&&(g.warning>0||g.hitFlash>0||g.pulses.some(pulse=>pulse.incoming))){
+      object.subVectors(r.pos,p.pos).transformDirection(st.camera.matrixWorldInverse)
+      const bearing=Math.atan2(object.x,-object.z)
+      const hit=g.hitFlash>0,urgent=1-clamp(g.warning/WARN)
+      const radius=clamp(Math.min(w,h)*.097,44,84),color=hit||urgent>.72?red:amber
+      c.save();c.translate(w*.5,h*.5);c.rotate(bearing)
+      if(hit)c.globalAlpha=smooth(0,.25,g.hitFlash)
+      const spread=.044+urgent*.039
+      meter(0,0,radius,'#09090799',6,spread,-Math.PI*(.5+spread))
+      meter(0,0,radius,color,hit?4:2.9,spread,-Math.PI*(.5+spread))
+      path([-7,-radius-5,0,-radius-13,7,-radius-5],color,1,true)
+      if(hit)path([-7,-radius+8,0,-radius+4,7,-radius+8],paper,2)
+      c.restore()
+    }
+    const mid=w*.5,base=this.touch?this.controlsTop-18:st.seated&&h>500?h*.938:h-47
     const steadiest=p.air>.112
     const cue=(label:string,x:number,y:number,color:string,size=14)=>{
       c.shadowColor='#000';c.shadowBlur=6*this.scale
@@ -315,25 +426,57 @@ export class Hud{
     }else if(p.s<55&&p.speed>2.1&&!this.touch){
       cue('WASD   Drive     /     Space   Brake',mid,base,paper,13)
     }
-    if(this.until>t){
-      c.globalAlpha=smooth(0,.22,this.until-t)
-      if(compact)cue(this.flash,mid,84,this.color,13)
-      else text(this.flash.toUpperCase(),margin,y+45,14,this.color)
-      c.globalAlpha=1
+    // Give skill awards their own row. A combo is often signalled on the
+    // very same step and must not replace the skill that earned it.
+    let row=y+44
+    const badge=(title:string,tint:string,alpha:number,rule=0)=>{
+      c.save();c.globalAlpha=alpha
+      const size=compact||h<515?11.5:13
+      c.font='500 '+size+'px '+mono
+      const width=c.measureText(title).width+23
+      c.shadowBlur=0;c.shadowOffsetY=0
+      c.fillStyle='#050d13bc';c.fillRect(margin,row-11,width,22)
+      c.fillStyle=tint;c.fillRect(margin,row-11,2.5,22)
+      if(rule>0)c.fillRect(margin,row+9.5,width*clamp(rule),1.5)
+      text(title,margin+11,row,size,tint)
+      c.restore();row+=26
     }
+    if(this.splitUntil>t)badge(this.split,this.splitColor,smooth(0,.25,this.splitUntil-t))
+    if(this.skillUntil>t)badge(this.skill,ice,smooth(0,.18,this.skillUntil-t))
+    if(g.combo>1){
+      const hot=t-this.comboAt<.32&&!st.film.reduced
+      // Scoring caps the multiplier at eight even on longer chains.
+      badge('COMBO ×'+Math.min(8,g.combo)+'  /  '+g.styleScore,hot?paper:ice,smooth(0,.3,g.comboTimer),g.comboTimer/5.5)
+    }
+    if(this.until>t)badge(this.flash.toUpperCase(),this.color,smooth(0,.22,this.until-t))
+    if(arena&&arena.shield[0]>.02)badge('SHIELD  '+shieldTime(arena.shield[0])+' S',ice,1)
     if(freeAim||!this.touch){
       const x=(aim.x+1)*w*.5,y=(1-aim.y)*h*.5
       const tint=locked||steadiest?ice:paper
-      const gap=(steadiest?6:10)+g.fireFlash*44
+      const steady=smooth(.005,.115,p.air)
+      const gap=11-5.6*steady+g.fireFlash*(st.film.reduced?0:41)
       c.shadowBlur=2.7*this.scale;c.shadowOffsetY=0
-      c.globalAlpha=g.cooldown>0?.69:1
-      if(locked)meter(x,y,gap+3,ice,1.4)
+      c.globalAlpha=g.cooldown>0?.75:1
+      if(locked){
+        c.save();c.shadowColor='#50d8ffb8';c.shadowBlur=5*this.scale
+        meter(x,y,gap+4,ice,1.35)
+        for(const sign of [-1,1]){
+          const edge=x+sign*(gap+11)
+          path([edge+5*sign,y-6,edge,y,edge+5*sign,y+6],ice,2)
+        }
+        c.restore()
+      }
       for(let j=0;j<4;j++){
         const dx=Math.cos(j*1.571),dy=Math.sin(j*1.571)
         path([x+dx*gap,y+dy*gap,x+dx*(gap+6),y+dy*(gap+6)],tint,1.9)
         if(g.hitMark>0){
           const a=dx-dy,b=dx+dy
-          path([x+a*8,y+b*8,x+a*14,y+b*14],ice,2.8)
+          const f=st.film.reduced?0:smooth(.18,.34,g.hitMark)
+          const inset=6+5*f,outset=inset+7+4*f
+          c.save();c.globalAlpha=smooth(0,.13,g.hitMark)
+          path([x+a*inset,y+b*inset,x+a*outset,y+b*outset],'#061318',5.1)
+          path([x+a*inset,y+b*inset,x+a*outset,y+b*outset],f>.3?paper:ice,2.85)
+          c.restore()
         }
       }
       c.fillStyle=tint;c.beginPath();c.arc(x,y,1.75,0,TAU);c.fill()

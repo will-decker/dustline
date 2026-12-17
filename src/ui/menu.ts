@@ -57,7 +57,7 @@ export class Menu{
         if(next!==this.mode){this.choose(next);this.selected()}
         tab.blur()}
     }
-    if(touch)byId('legend').innerText='Hold Drive • Steer with the arrows • Tap a target to pulse'
+    if(touch)byId('legend').innerText='Hold Drive or Boost  •  Steer with the arrows  •  Tap a target to pulse'
     if(!document.fullscreenEnabled)byId('fullscreen').hidden=true
     document.addEventListener('fullscreenchange',()=>{
       this.icon('fullscreen',document.fullscreenElement?'shrink':'expand',document.fullscreenElement?'Exit fullscreen':'Fullscreen','F')
@@ -92,6 +92,7 @@ export class Menu{
     byId('touch').hidden=!active||!this.touch;byId('replay').hidden=screen!=='replay'
     byId('hud').hidden=!active
     byId('rescue').hidden=!a
+    byId('boost').hidden=online
     this.icon('hold','pause',online?'Duel menu':'Pause','Esc')
     if(document.activeElement instanceof HTMLElement)document.activeElement.blur()
     if(!pause&&screen!=='result')return
@@ -114,6 +115,13 @@ export class Menu{
     stats.replaceChildren()
     const pairs=a?[['Score',a.points.join(' – ')],['Time',chrono(g.elapsed)],['Hits',g.hits+' / '+g.shots],['Air hits',String(g.airborneHits)]]:
       [['Time',chrono(g.elapsed)],['Cell',g.energy+'%'],[pause?'Route':'Airtime',pause?route:g.longest.toFixed(2)+' s'],['Hits',g.hits+' / '+g.shots]]
+    // Only solo runs carry skill counters. Compare completed sector
+    // durations here, not cumulative checkpoint timestamps.
+    if(!pause&&!online){
+      const best=g.sectorTimes.length?chrono(Math.min(...g.sectorTimes)):'—'
+      pairs.push(['Style',g.styleScore.toLocaleString('en-US')],['Clean landings',String(g.perfectLandings)],
+        ['Near misses',String(g.nearMisses)],a?['Airtime',g.longest.toFixed(2)+' s']:['Best split',best])
+    }
     for(const [title,value] of pairs){
       const pair=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd')
       dt.textContent=title;dd.textContent=value;pair.append(dt,dd);stats.append(pair)

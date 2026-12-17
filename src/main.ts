@@ -3,7 +3,7 @@ import RAPIER from '@dimforge/rapier3d-compat'
 import {Raycaster,Vector2,Vector3} from 'three'
 import {pursue,type Drive} from './simulation/buggy'
 import {STEP,line,clamp,type Mode} from './simulation/course'
-import {Encounter} from './simulation/encounter'
+import {Encounter,type Cue} from './simulation/encounter'
 import {Navigator,neutral} from './simulation/arena'
 import {present,type Sample} from './simulation/frame'
 import {landscapeData} from './render/terrain'
@@ -39,15 +39,19 @@ async function main(){
   let lastShot=-1,respawn=false
   const reel=new Recorder()
   let take:Take|undefined,playback:Playback|undefined,clip:Clip|undefined,download=''
-  const keys=new Set<string>(),heldForward=new Set<string>()
+  const keys=new Set<string>(),heldDrive=new Set<string>()
+  const touchControls=document.querySelectorAll<HTMLElement>('#touch [data-key]')
+  const boostKeys=['ShiftLeft','ShiftRight','KeyB']
+  const boostHeld=()=>boostKeys.some(k=>keys.has(k))
   const cursor=new Vector2(0,.11),point=new Vector2(),ray=new Raycaster(),projected=new Vector3()
   const score:Score=[]
   let arrival=false,origin=0,reviewCue=false,reviewOver=false
   const outcome=byId('outcome')
-  let t=0,acc=0,firing=false,queued=false,aimMoved=false,started=false,rear=false
+  let t=0,acc=0,hitPause=0,firing=false,queued=false,aimMoved=false,started=false,rear=false
   let hasContext=true,helmet=false
   const clear=()=>{
     keys.clear();firing=queued=rear=respawn=false
+    if(touch)for(const b of touchControls)b.classList.remove('held')
   }
   function choose(mode:Mode){
     if(game.mode!==mode){
@@ -69,9 +73,9 @@ async function main(){
   const reset=(retry=false,first?:Sample)=>{
     clear();game.reset(retry)
     if(first)present(game,first)
-    stage.reset(game);hud.clear();hud.countdown=hud.ping=0
+    stage.reset(game);hud.clear(game);hud.countdown=hud.ping=0
     cursor.set(0,.11);point.copy(cursor);aimMoved=started=false
-    acc=0;lastShot=-1;score.length=0
+    acc=hitPause=0;lastShot=-1;score.length=0
     if(audit)score.push(begin)
   }
   const aim=()=>{
@@ -97,6 +101,7 @@ async function main(){
     helmet=!helmet
     const b=button('lens')
     b.setAttribute('aria-pressed',String(helmet))
+    b.setAttribute('aria-label',helmet?'Chase camera':'Cockpit camera')
     b.title=helmet?'Chase camera (V)':'Cockpit camera (V)'
     if(!touch)byId('lens-label').textContent=helmet?'Chase cam':'Cockpit'
     b.blur()
@@ -105,17 +110,19 @@ async function main(){
   button('lens').onclick=switchView
   menu.changed=()=>paint(0)
   function park(){
-    if(menu.mode==='duel'&&!stage.portrait){
+    if(menu.mode==='duel'){
       stage.showcase(game,-15,664,.078,2.58,6.56,1.64,.55,.637,43,-17.45,675)
-    }else if(menu.mode!=='duel'&&stage.portrait)reset()
+    }else if(menu.mode==='chase'){
+      stage.showcase(game,11,681,-.413,.765,6.55,1.73,.62,.59,43)
+    }else if(stage.portrait)reset()
   }
   menu.selected=()=>{park();paint(0)}
   function beginRun(launch:boolean,withAudio=true,retry=false,first?:Sample){
     discard();choose(first?'private':menu.mode)
     reset(retry,first)
-    for(const key of heldForward)keys.add(key)
+    for(const key of heldDrive)keys.add(key)
     if(withAudio&&!manual)radio.start()
-    if(launch&&!game.arena)stage.launchFromTitle()
+    if(launch&&!game.arena)stage.launchFromTitle(game)
     if(first&&room)hud.countdown=(room.delay-performance.now())/1000
     menu.show('driving',game)
     t=performance.now();paint(0)
@@ -130,7 +137,7 @@ async function main(){
   function resume(){
     if(!hasContext||menu.screen!=='paused')return
     clear();radio.pause(false)
-    for(const key of heldForward)keys.add(key)
+    for(const key of heldDrive)keys.add(key)
     if(!manual&&!radio.playing)radio.start()
     menu.show('driving',game);t=performance.now()
     paint(0)
@@ -138,7 +145,7 @@ async function main(){
   function home(keepInvite=false){
     room?.close();room=undefined
     if(!keepInvite&&location.hash&&location.protocol!=='file:')history.replaceState(null,'',location.pathname+location.search)
-    discard();heldForward.clear();choose('quick');reset();radio.stop()
+    discard();heldDrive.clear();choose('quick');reset();radio.stop()
     park();menu.show('title',game);paint(0)
   }
 
@@ -147,7 +154,7 @@ async function main(){
   const invite=byId('invite') as HTMLInputElement,roomAction=button('room-action')
   function lobby(title:string,hint:string,action:string,run:()=>void){
     if(menu.screen!=='title'&&menu.screen!=='lobby'){
-      discard();choose('quick');reset();radio.stop();heldForward.clear()
+      discard();choose('quick');reset();radio.stop();heldDrive.clear()
     }
     park();menu.show('lobby',game)
     byId('room-title').textContent=title
@@ -361,7 +368,7 @@ async function main(){
       return
     }
     if(menu.screen==='lobby'){if(k==='Enter')activate();return}
-    if(k==='KeyW'||k==='ArrowUp')heldForward.add(k)
+    if(k==='KeyW'||k==='ArrowUp'||boostKeys.includes(k))heldDrive.add(k)
     if(k==='KeyR'){
       if(menu.screen==='driving')recover()
       else if(menu.screen==='result'&&room)activate()
@@ -375,11 +382,11 @@ async function main(){
     }
     keys.add(k)
   })
-  window.addEventListener('keyup',e=>{keys.delete(e.code);heldForward.delete(e.code)})
-  for(const b of document.querySelectorAll<HTMLElement>('#touch [data-key]')){
+  window.addEventListener('keyup',e=>{keys.delete(e.code);heldDrive.delete(e.code)})
+  for(const b of touchControls){
     const key=b.dataset.key!
-    b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);keys.add(key);e.preventDefault()}
-    b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>{keys.delete(key)}
+    b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);keys.add(key);b.classList.add('held');e.preventDefault()}
+    b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>{keys.delete(key);b.classList.remove('held')}
   }
   let pointerId=-1
   function aimPointer(e:PointerEvent){
@@ -402,7 +409,7 @@ async function main(){
   }
   const resize=()=>{stage.resize();hud.resize();if(hasContext)paint(0)}
   window.addEventListener('resize',resize)
-  const focusLost=()=>{heldForward.clear();clear();if(room)room.drive(neutral);else pause()}
+  const focusLost=()=>{heldDrive.clear();clear();if(room)room.drive(neutral);else pause()}
   window.addEventListener('blur',focusLost)
   document.addEventListener('visibilitychange',()=>{
     if(document.hidden){focusLost();if(clip)skip()}
@@ -412,16 +419,21 @@ async function main(){
   canvas.addEventListener('webglcontextrestored',()=>location.reload())
   const down=(a:string,b:string)=>Number(keys.has(a)||keys.has(b))
   function input():Drive{
-    return {throttle:down('KeyW','ArrowUp')-down('KeyS','ArrowDown'),steer:down('KeyD','ArrowRight')-down('KeyA','ArrowLeft'),brake:keys.has('Space'),digital:true}
+    return {throttle:down('KeyW','ArrowUp')-down('KeyS','ArrowDown'),steer:down('KeyD','ArrowRight')-down('KeyA','ArrowLeft'),
+      brake:keys.has('Space'),digital:true,boost:boostHeld()}
   }
+  const bumps:Partial<Record<Cue,number>>={boost:.23,perfect_land:.26,near_miss:.16,combo:.095,hit:.84,fire:.15}
   function signals(){
     reel.record(game)
     for(const e of game.signals){
       stage.effects.event(e,game);hud.event(e,game)
-      if((e.cue==='land'||e.cue==='bump')&&e.actor!==1)stage.bump(.64*(e.strength??.5))
+      if(e.actor!==1){
+        const amount=bumps[e.cue]
+        if(e.cue==='land')stage.touchdown(game,e.strength??.5)
+        else if(e.cue==='bump')stage.bump(.64*(e.strength??.5))
+        else if(amount)stage.bump(amount)
+      }
       if(e.cue==='recover'&&e.strength===0){stage.heading=driver.heading;stage.film.reset()}
-      if(e.cue==='hit')stage.bump(.87)
-      if(e.cue==='fire')stage.bump(.15)
       const s=listen(game,e)
       radio.event(s)
       if(audit)score.push(s)
@@ -430,10 +442,16 @@ async function main(){
   }
   const advance=(auto=-1,shoot=false)=>{
     if(game.state!=='running')return
-    const drive=auto<0?input():navigator?navigator.drive():pursue(driver,auto)
-    if(drive.throttle||auto>=0||queued||shoot)started=true
+    let drive=auto<0?input():navigator?navigator.drive():pursue(driver,auto)
+    if(auto>=0&&boostHeld())drive={...drive,boost:true}
+    if(drive.throttle||drive.boost||auto>=0||queued||shoot)started=true
     if(!started)return
+    const previousStop=game.hitstop
     game.step(drive)
+    if(game.hitstop>previousStop&&!room&&!stage.film.reduced){
+      stage.bump(.94)
+      if(!manual)hitPause=.055
+    }
     if(firing||queued||shoot){
       if(shoot){
         projected.copy(game.rival.pos);projected.y+=.51
@@ -510,10 +528,16 @@ async function main(){
     t=now
     if(menu.screen==='paused'&&!room)return
     if(menu.screen==='driving'&&game.elapsed>.5)stage.adjust(dt)
-    acc+=dt
+    // Consume the hit pause on the wall clock. The simulation's hitstop
+    // flag counts down in fixed steps and would stretch itself at 0.22×.
+    // Explicit loop(n) calls, replays and network clocks keep their cadence.
+    const pauseTime=menu.screen==='driving'&&!room&&!stage.film.reduced?Math.min(dt,hitPause):0
+    hitPause-=pauseTime
+    const paced=dt-pauseTime*(1-.22)
+    acc+=paced
     const n=Math.floor(acc/STEP)
     acc-=n*STEP
-    frame(dt,n)
+    frame(paced,n)
   }
   const id=invited()
   home(true)
@@ -531,6 +555,8 @@ async function main(){
       const p=driver,r=game.rival
       const rival=projected.copy(r.pos);rival.y+=.48;rival.project(stage.camera)
       return {screen:menu.screen,mode:game.mode,sector:game.sector,route:game.route,state:game.state,elapsed:game.elapsed,charge:game.energy,
+        boostCharge:game.boostCharge,boosting:game.boosting,combo:game.combo,styleScore:game.styleScore,
+        cleanLandings:game.perfectLandings,nearMisses:game.nearMisses,splits:game.sectorSplits,hitstop:game.hitstop,
         points:game.arena?.points,carrier:game.arena?.carrier,gate:game.arena?.gateIndex,countdown:hud.countdown,latency:hud.ping,
         replay:playback?.angle,arrival,highlight:take?.action,recording:!!clip,rear:stage.rear,seat:stage.seated,
         hits:game.hits,shots:game.shots,airHits:game.airborneHits,air:p.air,travel:p.jumpDistance,flight:p.lastFlight,
