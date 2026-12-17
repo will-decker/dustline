@@ -57,6 +57,20 @@ export function surveyMap(course:Course){
   return survey
 }
 
+// Linear interpolation over triangular beds gives a fracture a sharp
+// change of slope. The offsets are fixed to the survey, even across LODs.
+function strata(u:number,v:number){
+  const x=Math.floor(u),y=Math.floor(v),a=u-x,b=v-y
+  const corner=(i:number,j:number)=>{
+    let h=Math.imul(i,0x27d4eb2d)^Math.imul(j,0x165667b1)
+    h=Math.imul(h^(h>>>15),0x85ebca6b)
+    return (h^(h>>>13))/2147483648
+  }
+  const left=corner(x,y),right=corner(x+1,y+1)
+  return a>b?left*(1-a)+corner(x+1,y)*(a-b)+right*b:
+    left*(1-b)+corner(x,y+1)*(b-a)+right*a
+}
+
 // Sculpt only the distant DEM. The driving surface and its Rapier samples
 // stay intact. A tilted, broken sequence of benches cuts across the old
 // valley, with a much wider apron on the west wall than on the east.
@@ -82,15 +96,27 @@ function highlands(outer:Int16Array){
     const saddle=1-.51*smooth(170,520,-x)*(1-smooth(440,1030,Math.abs(s-930)))
     heights[k]=h+cut*(uplift*fault*saddle-(1-saddle)*h*.49)
     let basalt=cut*scar*uplift
-    // A single oblique fault truncates the west wall. The broad fan
-    // below the exposed bed runs out towards the mouth of the valley.
-    if(x< -225&&s>1110){
-      const ridge=smooth(225,617,-x)*(1-smooth(986,1440,-x))
-      const fold=s-1304+.407*x+warp*1.72+24*Math.sin(x*.019-s*.006)
-      const apron=smooth(-129,-7,fold)*(1-smooth(19,96,fold))
-      const step=smooth(-12,22,fold)*(1-smooth(80,367,fold))
-      heights[k]+=ridge*(16*apron+33*step)
-      basalt+=ridge*(.27*apron+.61*smooth(-27,-6,fold)*(1-smooth(11,37,fold)))
+    // Offset, stepped slabs form the western headwall. The main gully
+    // interrupts both ledges, leaving a long fan below a sharp buttress.
+    // Bake the displaced elevations into the light horizon as well.
+    if(x< -225&&s>1050){
+      const w=-x,wall=smooth(253,534,w)*(1-smooth(1100,1450,w))
+      const along=w+.23*(s-1490),across=s-1318-.39*w
+      const slab=strata(along/131,across/186)
+      const rubble=strata((along-.28*across)/33,(across+.31*along)/49)
+      const fold=across+warp*1.43+slab*65+rubble*11
+      const crest=wall*smooth(-200,-24,fold)*(1-smooth(139,373,fold))
+      const cleft=Math.max(0,1-Math.abs(along-851+.25*across+warp)/73)
+      const shelf=fold+31*slab-13*rubble
+      const ledge=clamp((fold+17)/34),bench=clamp((shelf-54)/23)
+      const spur=Math.max(0,1-Math.abs(along-978+warp)/127)
+      const peak=Math.max(0,1-Math.abs(across-81)/192)
+      const fan=wall*smooth(-171,-52,fold)*(1-smooth(-44,40,fold))
+      heights[k]+=crest*(31*ledge+21*bench+peak*(39*slab+38*spur-49*cleft)+10*rubble)
+        +fan*(11+13*cleft+4*rubble)
+      const cliff=smooth(-30,-12,fold)*(1-smooth(6,27,fold))
+        +.66*smooth(44,58,shelf)*(1-smooth(73,85,shelf))
+      basalt+=crest*(.81*cliff+.58*cleft+.29*Math.abs(rubble))+fan*.17
     }
     data[4*k+3]=Math.round(255*Math.min(1,basalt))
   }
@@ -123,6 +149,86 @@ export const surveySampling=`
     return dot(textureLod(survey,uv,0.).rg,vec2(256.,1.)*.51)-65.536;
   }`
 
+// The flood housings, their aim and the light received by stones and soil
+// share world-space coordinates. The rear pair reach the shadow cast by
+// the counterweight gallery, down-course of the deck in the low sun.
+const station=318,deck=22.6
+export const transfer={
+  s:station,deck,
+  lights:[
+    [-6,2.7,-3.8,2,5.2],[5,2.7,4.6,-1.6,5.7],
+    [-2,-2.7,-1.7,-21.9,5.4],[9,-2.7,6.2,-24,5.9]
+  ].map(([x,z,tx,tz,width])=>{
+    const lens=new T.Vector3(x,deck-1.62,z-station)
+    const aim=new T.Vector3(tx,0,tz-station)
+    return {lens,aim,width}
+  })
+}
+function makeLights(){
+  return {
+    hubA:{value:new T.Vector3()},vehicle:{value:new T.Vector4(0,0,0,1)},
+    fixtures:{value:transfer.lights.map(l=>l.lens)},
+    throwAxis:{value:transfer.lights.map(({lens,aim,width})=>{
+      const ray=aim.clone().sub(lens),focus=ray.length()/width
+      return new T.Vector4(...ray.normalize().toArray(),focus)
+    })}
+  }
+}
+// A stage owns one atlas. Its ground and rock programs must receive the
+// very same live rover pose, including during scrubbing and cockpit shots.
+const stageLights=new WeakMap<SunAtlas,ReturnType<typeof makeLights>>()
+export function surfaceLights(atlas:SunAtlas){
+  let lights=stageLights.get(atlas)
+  if(!lights)stageLights.set(atlas,lights=makeLights())
+  return lights
+}
+export const localLighting=`
+  uniform vec3 hubA,fixtures[${transfer.lights.length}];
+  uniform vec4 vehicle,throwAxis[${transfer.lights.length}];
+  vec2 roverSpace(vec3 p){
+    return mat2(vehicle.w,-vehicle.z,vehicle.z,vehicle.w)*(p.xz-hubA.xz);
+  }
+  vec3 localLight(vec3 p,vec3 n,vec2 local){
+    vec3 light=vec3(0.);
+    if(abs(p.z+${station+10}.)<25.&&abs(p.x)<18.){
+      for(int i=0;i<${transfer.lights.length};i++){
+        vec3 ray=fixtures[i]-p;
+        float d2=dot(ray,ray);
+        vec3 dir=ray*inversesqrt(max(.01,d2));
+        float cosA=max(0.,-dot(dir,throwAxis[i].xyz));
+        float r2=(1.-cosA*cosA)*throwAxis[i].w*throwAxis[i].w;
+        float cone=(1.-smoothstep(.35,1.18,r2))*(1.-.46*smoothstep(.01,.52,r2));
+        light+=vec3(.904,.99,1.086)*cone*max(0.,dot(dir,n))*157./(119.+d2);
+      }
+    }
+    // Paired dipped beams. Keep the two hot spots separate in the near
+    // field, with a broader feather of spill where the beams overlap.
+    float z=-local.y-1.61;
+    if(z>.32&&z<28.&&abs(local.x)<1.48+.32*z){
+      float side=local.x<0.?-1.:1.;
+      float x=local.x-side*.88;
+      float rise=hubA.y+.19-p.y;
+      float off=abs(x-side*.082*z);
+      float core=1.-smoothstep(.24+.048*z,.44+.127*z,off);
+      float spill=1.-smoothstep(.52+.094*z,.59+.309*z,off);
+      float slope=rise/max(1.,z);
+      float aperture=smoothstep(-.18,-.025,slope)*(1.-smoothstep(.31,.59,slope));
+      float beam=(.78*core+.22*spill)*aperture*smoothstep(.32,1.93,z)*(1.-smoothstep(20.,28.,z));
+      vec2 ray=vec2(-vehicle.w*x-vehicle.z*z,vehicle.z*x-vehicle.w*z);
+      vec3 dir=normalize(vec3(ray.x,rise,-ray.y));
+      // Test the surveyed bed between the emitter and receiver. A crest
+      // blocks the light beyond it even when the rover is in flight.
+      for(int i=1;i<=3;i++){
+        float f=float(i)*.25;
+        float h=bedrock(surveyUV(vec2(p.x,-p.z)+ray*f));
+        beam*=smoothstep(-.049,.064,p.y+rise*f-h);
+      }
+      float facing=clamp(.12+dot(n,dir)*(4.3+.35*z),0.,1.64);
+      light+=vec3(1.048,1.013,.958)*.124*beam*facing/(1.+.0064*z*z);
+    }
+    return light;
+  }`
+
 const hash=`
   vec3 hash23(vec2 cell){
     vec3 p=fract(cell.xyx*vec3(.1031,.1030,.0973));
@@ -133,7 +239,7 @@ const hash=`
 function earthDisc(scene:T.Scene,texture:T.Texture){
   const mat=new T.ShaderMaterial({
     side:T.BackSide,depthWrite:false,
-    uniforms:{marble:{value:texture},sun:{value:SUN},direction:{value:new T.Vector3(-.403,.267,-1).normalize()}},
+    uniforms:{marble:{value:texture},sun:{value:SUN},direction:{value:new T.Vector3(-.417,.251,-1).normalize()}},
     vertexShader:`
     varying vec3 directionFromEye;
     void main(){
@@ -215,8 +321,7 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
     uniforms:{...T.UniformsUtils.clone(T.UniformsLib.lights),...atlas.uniform,blockers:{value:atlas.target.texture},
       nearSoil:{value:m.floor},field:{value:m.basin},relief:{value:m.relief},solar:{value:SUN},hills:{value:m.valley},gravel:{value:m.gravel},powder:{value:m.powder},
       survey:{value:surveyMap(m.course)},massif:{value:slopes},
-      hubA:{value:new T.Vector3()},hubB:{value:new T.Vector3(0,200,0)},
-      vehicle:{value:new T.Vector4(0,0,0,1)},other:{value:new T.Vector2(0,1)},
+      ...surfaceLights(atlas),hubB:{value:new T.Vector3(0,200,0)},other:{value:new T.Vector2(0,1)},
       burst:{value:new T.Vector4(0,0,0,0)},pulse:{value:new T.Vector4(0,0,0,0)}},
     lights:true,
     vertexShader:`
@@ -256,8 +361,9 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
       uniform sampler2D nearSoil,field,hills,gravel,powder,relief,blockers,massif;
       uniform vec3 solar;
       uniform vec2 other;
-      uniform vec3 hubA,hubB;
-      uniform vec4 vehicle,burst,pulse;
+      ${localLighting}
+      uniform vec3 hubB;
+      uniform vec4 burst,pulse;
       varying vec3 groundPos;
       varying vec4 site;
       // The sun's angular radius is about 0.00465 rad. Wires high above
@@ -294,13 +400,16 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         const float tile=9.24;
         vec2 uv=(xs+.12*sin(xs.yx*.87+xs*.44))/tile;
         vec2 dx=dFdx(uv),dy=dFdy(uv);
-        if(dist>=18.)return vec4(1.);
+        if(dist>=22.)return vec4(1.);
         float texels=float(textureSize(relief,0).x);
         float area=max(dot(dx,dx),dot(dy,dy))*texels*texels;
         float lod=clamp(.5*log2(max(1.,area))-.71,0.,4.6);
         float pixel=exp2(lod)/texels;
-        float near=1.-smoothstep(9.,18.,dist);
-        float amplitude=.073*near;
+        float near=1.-smoothstep(11.,22.,dist);
+        // Keep the compacted trail finer than the broken shoulder. Fade
+        // relief by footprint as well as range at grazing view angles.
+        float rough=smoothstep(1.25,4.4,abs(site.w));
+        float amplitude=mix(.075,.094,rough)*near*(1.-.36*smoothstep(2.1,4.6,lod));
         vec2 dir=vec2(eye.x,-eye.z);
         vec2 travel=dir*amplitude/(tile*max(.19,eye.y-dot(dir,site.xy)));
         vec2 at=uv+travel*.75;
@@ -318,7 +427,7 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         vec2 offset=vec2(pixel,0.);
         vec2 slope=vec2(textureLod(relief,at+offset,lod).a-textureLod(relief,at-offset,lod).a,
                         textureLod(relief,at+offset.yx,lod).a-textureLod(relief,at-offset.yx,lod).a);
-        gradient+=clamp(slope*amplitude/(2.*pixel*tile),vec2(-1.2),vec2(1.2))*.77;
+        gradient+=clamp(slope*amplitude/(2.*pixel*tile),vec2(-1.2),vec2(1.2))*.91;
         vec2 key=normalize(vec2(solar.x,-solar.z));
         float elevation=max(.035,solar.y/length(solar.xz)-dot(key,site.xy));
         float blocker=0.;
@@ -328,10 +437,13 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
           float h=textureLod(relief,at+key*(d/tile),lod).a;
           blocker=max(blocker,(h-sample0.a)*amplitude-d*elevation);
         }
-        float sun=1.-.964*smoothstep(.00073,.0046+stepM*.057,blocker);
+        float sun=1.-.89*smoothstep(.00131,.0044+stepM*.058,blocker);
         float ao=clamp((sample0.b-.67*sample0.g)/.2376,.32,1.21);
         float clod=smoothstep(.29,.52,sample0.a);
-        return mix(vec4(1.),vec4(sample0.g*1.628,ao,sun,1.-.19*clod),near);
+        // Green already contains the baked key. Limit its dark tail so
+        // the traced penumbra is not applied twice to every tiny grain.
+        float dust=clamp(sample0.g*1.628,.81,1.21);
+        return mix(vec4(1.),vec4(dust,ao,sun,1.-.15*clod),near);
       }
       // An eroded paraboloid with a raised lip. Its cast shadow is the
       // intersection of a ray toward the sun with the up-sun rim. Work in
@@ -351,10 +463,10 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         vec2 axis=p/rho;
         float angle=atan(axis.y,axis.x+.00001)+seed.y*6.28;
         float lobes=.044*sin(3.*angle)+.026*sin(7.*angle)+.014*sin(15.*angle);
-        float d=rho*(1.+lobes+.071*axis.x*axis.y)+.155*(grit-.62);
+        float d=rho*(1.+lobes+.071*axis.x*axis.y)+.126*(grit-.62);
         float bowl=max(0.,1.-d*d);
-        float depth=.076+.188*age*age;
-        float width=mix(.287,.171,fresh);
+        float depth=.082+.21*age*age;
+        float width=mix(.271,.159,fresh);
         float edge=(d-.989)/width;
         float lip=exp(-edge*edge);
         float rise=depth*(.181+.043*sin(5.*angle)+.033*sin(11.*angle));
@@ -395,11 +507,11 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         float lane=abs(axle)-1.065;
         float shoulder=abs(lane)+.067*(grit-.62);
         float contact=1.-smoothstep(.143,.28,shoulder);
-        float rim=1.-smoothstep(.0,.127,abs(shoulder-.269));
+        float rim=1.-smoothstep(.0,.119,abs(shoulder-.269));
         float tread=xs.y/.0893+abs(lane)*3.6;
         float lug=cos(tread*6.283185)*(1.-smoothstep(.17,.56,fwidth(tread)));
         float worn=(.68+.23*sin(.172*xs.y+.39*axle)+.09*sin(.61*xs.y))*(1.-smoothstep(35.,92.,depth));
-        gradient.x+=sign(lane*axle)*rim*.067*worn;
+        gradient.x+=sign(lane*axle)*rim*.098*worn;
         return worn*(contact*(.283+.122*lug)-.071*rim);
       }
       void main(){
@@ -425,8 +537,8 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         float weather=texture2D(gravel,xz/56.,1.1).r;
         // Separate the angular scree from the dust. Preserve the sharp
         // crushed-grain shadows without amplifying low-frequency albedo.
-        float detail=1.+(pebbles-.605)*(.89-.78*smoothstep(22.,128.,depth));
-        detail*=1.+(fines-.605)*(.92-.85*smoothstep(6.,34.,depth));
+        float detail=1.+(pebbles-.605)*(.83-.72*smoothstep(22.,128.,depth));
+        detail*=1.+(fines-.605)*(.79-.72*smoothstep(6.,34.,depth));
         detail*=mix(1.,fine.x,.36);
         float track=ruts(xz,depth,pebbles,gradient);
         float open=smoothstep(1.41,5.94,abs(site.w));
@@ -462,8 +574,12 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         // Sheared beds underlie the brighter, broken talus. A broad
         // up-sun slope keeps a different value from a cliff in its lee.
         float bed=groundPos.y+.067*xz.x+.029*xz.y+3.28*sin(xz.x*.032+xz.y*.017);
-        vec2 bedding=vec2(.81*xz.y-.52*xz.x+.12*bed,bed);
-        float broken=texture2D(gravel,bedding*vec2(.00179,.0084)).r;
+        // Project along the strike of the west wall. Looking up the
+        // valley must not stretch every fracture into a horizontal line.
+        float west=smoothstep(40.,288.,-xz.x);
+        vec2 bedding=mix(vec2(.81*xz.y-.52*xz.x+.12*bed,bed)*vec2(.00179,.0084),
+                         vec2(xz.x+.34*xz.y+.23*bed,bed-.14*xz.x)*vec2(.00148,.00223),west);
+        float broken=texture2D(gravel,bedding).r;
         // On the low shoulders, slumped cover exposes angular patches of
         // bedrock. Break up the crest without changing the driven profile.
         float shoulder=open*(1.-region)*smoothstep(.116,.47,length(macro));
@@ -472,7 +588,10 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         if(region>0.){
           float scarp=smoothstep(.064,.48,length(macro));
           float talus=1.+scarp*(.52*(broken-.609)+.32*(weather-.609));
-          float mare=1.-outcrop.y*clamp(.88-.31*broken,.36,.86);
+          float flank=west*smoothstep(.19,.78,length(macro));
+          float band=clamp(outcrop.y+.28*flank*basalt,0.,1.);
+          float mare=1.-band*clamp(.95-.25*broken,.45,.89);
+          talus*=1.+flank*(1.22*(broken-.609)+.27*(weather-.609));
           float direct=pow(clamp(baseCos*4.06,0.,2.6),.79)*outcrop.x;
           float rake=(.38+.62*clamp(b*1.29,0.,1.))*direct;
           float ridge=(.54*rake+.31*min(2.2,light)*(.12+.88*outcrop.x))*talus*mare;
@@ -480,17 +599,18 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
         }
         // Bright churned dust fans away from a dark exposed basalt cut.
         // Keep this entirely on the broken reflector side of the trench.
-        vec2 scar=xz-vec2(41.,773.);
-        if(abs(scar.x)<32.&&abs(scar.y)<20.){
+        vec2 scar=xz-vec2(26.,771.);
+        if(abs(scar.x)<20.&&abs(scar.y)<20.){
           float lateral=abs(scar.x+.86*(pebbles-.6));
-          float margin=1.-smoothstep(17.,27.,lateral);
-          float lip=scar.y+.012*scar.x*scar.x+4.1*(weather-.6)+1.72*(pebbles-.6);
+          float margin=1.-smoothstep(6.,15.,lateral);
+          float lip=scar.y-.23*scar.x+.024*scar.x*scar.x+4.1*(weather-.6)+1.72*(pebbles-.6);
           float ejecta=1.-smoothstep(0.,15.,abs(lip));
           float cut=1.-smoothstep(1.68,8.9,abs(lip));
           float debris=clamp(.92+1.67*(pebbles-.605),.24,1.47);
           soil.x*=1.+margin*(.173*ejecta*debris-.63*cut);
           soil.z*=1.-.28*cut*margin;
         }
+        float available=smoothstep(.036,.38,light);
         light*=detail*detail*scattering*soil.x*ratio;
         float farShade=mix(sunOnGround(groundPos+vec3(.018,.159,.008)),1.,region);
         float shade=farShade;
@@ -499,12 +619,14 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
           shade=min(mix(getShadowMask(),1.,handoff),mix(farShade,1.,.12*(1.-handoff)));
         }
 
+        // Only a broad occluder lifts the indirect term. Leave the tiny
+        // self-shadows of clods and crater lips dark even on bright flats.
+        float shelter=1.-shade*available;
         shade*=soil.y;
         float contact=site.z*(1.-region);
         float occlusion=.43*cell(groundPos.xz,hubA)+.35*cell(groundPos.xz,hubB);
         occlusion+=contact*contact*.68;
-        vec2 local=groundPos.xz-hubA.xz;
-        vec2 toRover=mat2(vehicle.w,-vehicle.z,vehicle.z,vehicle.w)*local;
+        vec2 toRover=roverSpace(groundPos);
         vec2 wheels=abs(toRover)-vec2(1.065,1.38);
         occlusion+=.82*exp(-6.*dot(wheels,wheels)-5.*max(.0,hubA.y-groundPos.y-.85));
         if(hubB.y<150.){
@@ -512,11 +634,13 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
           wheels=abs(rival)-vec2(1.065,1.38);
           occlusion+=.8*exp(-6.*dot(wheels,wheels)-5.*max(.0,hubB.y-groundPos.y-.85));
         }
-        // The dark flank is lit by reflected ground light and the two headlamps.
-        float bounce=clamp(.71+.29*n.y+.32*n.x+.16*weather,.42,1.48);
-        float ambient=mix(.0094,.0045,region)*bounce*detail*fine.y*soil.z*soil.x;
-        ambient*=.88+.12*fine.z;
-        vec3 color=vec3(1.052,1.,.964)*ambient;
+        // Warm return from the sunward slope. Its direction still models
+        // the ruts in the umbra, before contact occlusion and wheel shadows.
+        float bounce=clamp(.54+.39*n.y+.47*n.x+.19*n.z+.14*weather,.36,1.53);
+        float albedo=detail*soil.z*soil.x*mix(1.,fine.y,.79);
+        float ambient=mix(.012+.02*shelter+.006*(1.-fine.z),.0057,region)*bounce*albedo;
+        ambient*=.83+.17*fine.z;
+        vec3 color=vec3(1.089,1.018,.951)*ambient;
         color+=vec3(1.034,1.007,.963)*.198*max(0.,light-.017)*shade;
         // Sparse glass beads. Facets stay fixed to the ground, then gleam
         // only while the sun, normal and moving eye line up.
@@ -530,27 +654,7 @@ function groundMaterial(m:Landscape,atlas:SunAtlas,slopes:T.DataTexture){
           color+=vec3(.91,.861,.734)*fleck*smoothstep(.971,.999,shine)
                 *shade*smoothstep(.04,.31,incidence)*(1.-smoothstep(6.,14.,depth));
         }
-        // Two low lamps with a cutoff and a grazing incidence response.
-        // Check the actual road between the lens and the patch, so the
-        // crest of a berm can shield the ground immediately behind it.
-        float z=-toRover.y-1.61;
-        if(z>.14&&z<16.&&abs(toRover.x)<1.61+.43*z){
-          float x=toRover.x-sign(toRover.x)*.88;
-          float rise=hubA.y+.19-groundPos.y;
-          vec2 aim=vec2(x,rise-.122*z)/max(.97,z);
-          float aperture=(1.-smoothstep(.172,.39,abs(aim.x)))*(1.-smoothstep(.21,.43,abs(aim.y)));
-          float beam=aperture*smoothstep(.42,1.74,z)*(1.-smoothstep(10.,16.,z));
-          vec2 ray=vec2(-vehicle.w*x-vehicle.z*z,vehicle.z*x-vehicle.w*z);
-          vec3 lamp=normalize(vec3(ray.x,rise,-ray.y));
-          float facing=clamp(dot(n,lamp)*4.7,0.,1.94);
-          for(int i=1;i<4;i++){
-            float f=float(i)*.25;
-            float h=bedrock(surveyUV(xz+ray*f));
-            beam*=smoothstep(-.025,.043,groundPos.y+rise*f-h);
-          }
-          float flux=.034*beam*facing/(1.+.036*z*z);
-          color+=vec3(1.06,1.004,.947)*flux*detail*fine.y*soil.x*soil.z;
-        }
+        color+=localLight(groundPos,n,toRover)*albedo;
         color*=1.-clamp(occlusion,0.,.94);
         color+=vec3(.0007,.0008,.0009)*smoothstep(230.,1600.,depth);
         vec3 p=burst.xyz-groundPos;
@@ -627,7 +731,7 @@ export function buildTerrain(scene:T.Scene,m:Landscape,atlas:SunAtlas){
     const x0=xs[i],s0=ss[j],x1=xs[i+w-1],s1=ss[j+h-1]
     const inRange=x0<150&&x1>-150&&s0<1350&&s1>-55
     const span=Math.max(x1-x0,s1-s0)
-    const coarsest=inRange?8:span>790?2:4
+    const coarsest=inRange?8:x1< -225&&s1>1080?1:span>790?2:4
     const levels=[1,2,4,8].map(n=>tileIndex(w,h,Math.min(n,coarsest)))
     geom.setIndex(levels[0]);geom.computeBoundingSphere()
     const mesh=new T.Mesh(geom,mat)
