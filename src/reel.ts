@@ -5,11 +5,12 @@ import {plan,filmTime,type Angle} from './director'
 import type {Effects} from './render/traces'
 
 export const SECONDS=6
-const ROLL=4.16,LEAD=.64
+const ROLL=4.16,LEAD=.64,RUNUP=.4,SETTLE=1.35
 // Skills belong to the local replay. Keep the shared room packet unchanged.
 function telemetry(g:Encounter){
   return {
     motor:{boostCharge:g.boostCharge,boosting:g.boosting,boostSurge:g.boostSurge},
+    rivalMotor:{boostCharge:g.rival.boostCharge,boosting:g.rival.boosting,boostSurge:g.rival.boostSurge},
     skills:{...g.skills[0].snapshot(),hitstop:g.hitstop,cleanLandFlash:g.cleanLandFlash,nearMissFlash:g.nearMissFlash}
   }
 }
@@ -22,6 +23,7 @@ function show(g:Encounter,lo:Recorded,hi?:Recorded,t=lo.t){
   const state=(hi&&t>=hi.t?hi:lo).telemetry
   if(state){
     Object.assign(g.player,state.motor)
+    Object.assign(g.rival,state.rivalMotor)
     Object.assign(g.skills[0],state.skills)
   }
 }
@@ -36,7 +38,15 @@ export interface Take {
   action:string
   peak:number
 }
-interface Moment{at:number;score:number;action:string;focus:number}
+interface Moment{
+  at:number;score:number;action:string;focus:number;recovery:number
+  launch?:number;landing?:number
+}
+// Keep the selected impact or apex at the centre of the speed ramp. An
+// early air hit needs more roll after it, a late one needs more before it.
+function halfSpan(m:Moment){
+  return Math.max(ROLL*.5,m.recovery,m.at-(m.launch??m.at)+RUNUP,(m.landing??m.at)-m.at+SETTLE)
+}
 export class Recorder {
   private live:Recorded[]=[]
   private kept:Recorded[]=[]
@@ -61,7 +71,8 @@ export class Recorder {
     const close=r.active&&distance<27
     const choose=(score:number,action:string,at=g.elapsed,focus=0)=>{
       if(score<=(this.selected?.score??0)||at<1.6)return
-      this.selected={at,score,action,focus}
+      const recovery=action==='Air hit'||action==='Pulse hit'?g.stun+.2:0
+      this.selected={at,score,action,focus,recovery}
       this.kept=this.live.slice()
     }
     const chain=clamp(g.combo-1,0,5)
@@ -70,7 +81,9 @@ export class Recorder {
         const midair=power>1
         const height=clamp(p.pos.y-g.course.h(p.x,p.s)-1,0,3)
         const dish=Math.abs(p.s-CRATER)<32&&height>1
-        const quality=(close?2.5:0)+height+Math.min(1.6,p.air)+(dish?5:0)-(distance<4.5?4:0)
+        // Prefer a clear airborne exchange to a later hit just above the
+        // ground, even if the latter added another link to the combo.
+        const quality=(close?2.5:0)+height*1.7+Math.min(1.6,p.air)+(dish?5:0)-(distance<4.5?4:0)
         choose((midair?40+chain*1.5:14)+quality,midair?'Air hit':'Pulse hit',g.elapsed,1)
       }
       if(cue==='drop'){
@@ -93,29 +106,53 @@ export class Recorder {
         choose(23+clamp(power-12,0,11)+chain*.5,'Near miss',at,close?.8:0)
       }
       if(cue==='land'&&!actor&&p.lastFlight>.42&&p.jumpDistance>6){
-        let height=-Infinity,apex=g.elapsed-p.lastFlight*.5
+        const launch=g.elapsed-p.lastFlight
+        let height=-Infinity,apex=g.elapsed-p.lastFlight*.5,paired=false
         for(let j=this.live.length-1;j>=0;j--){
           const f=this.live[j],a=f.actor[0]
-          if(f.t<g.elapsed-p.lastFlight)break
+          if(f.t<launch)break
           const clear=a[1]-g.course.h(a[0],-a[2])
-          if(!a[11]&&clear>height){height=clear;apex=f.t}
+          if(!a[11]&&clear>height){
+            height=clear;apex=f.t
+            const b=f.actor[1]
+            paired=!!b[10]&&Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2])<27
+          }
         }
-        const quality=Math.min(p.jumpDistance*.16,10)+(g.sector===1?3:0)+(close?1.7:0)
-        choose((p.jumpDistance>40?23:9)+quality,'Lunar jump',apex,close?.41:0)
+        const quality=Math.min(p.jumpDistance*.16,10)+(g.sector===1?3:0)+(paired?1.7:0)
+        choose((p.jumpDistance>40?23:9)+quality,'Lunar jump',apex,paired?.78:0)
+        const m=this.selected
+        if(m&&m.at>=launch-1/60&&(m.action==='Air hit'||m.action==='Lunar jump')){
+          m.launch=launch;m.landing=g.elapsed
+        }
       }
     }
     if(r.active&&!g.hidden&&distance<15&&p.speed>5)choose(4,'Close pass',g.elapsed,.8)
     if(g.elapsed>3&&p.speed>8)choose(1,'On the move',g.elapsed,.1)
-    if(this.selected&&this.kept.at(-1)!==frame&&frame.t<=this.selected.at+ROLL*.51+.05)this.kept.push(frame)
+    const m=this.selected
+    if(m&&this.kept.at(-1)!==frame){
+      const flying=m.action==='Air hit'&&p.air>0&&frame.t-p.air<=m.at
+      // The first touchdown can be followed by a long one-sided skip.
+      // Leave room to see the unloaded wheels return to the road.
+      const settling=m.landing!==undefined&&frame.t-m.landing<2.25
+      if(settling&&p.ground<4)m.recovery=Math.max(m.recovery,frame.t-m.at+.18)
+      if(flying||settling||frame.t<=m.at+halfSpan(m)+.05)this.kept.push(frame)
+    }
   }
   finish():Take|undefined{
     if(!this.selected||this.kept.length<2)return
-    const {at,action,focus}=this.selected
+    const {at,action,focus,launch,landing}=this.selected
     const a=this.kept
-    const end=Math.min(a.at(-1)!.t,Math.max(a[0].t+ROLL,at+ROLL*.5))
-    const start=Math.max(a[0].t,end-ROLL)
+    const half=halfSpan(this.selected)
+    const end=Math.min(a.at(-1)!.t,Math.max(a[0].t+ROLL,at+half))
+    const start=Math.max(a[0].t,Math.min(at-half,end-ROLL))
     if(end-start<2.5)return
-    const frames=a.filter(f=>f.t>start-LEAD-.05&&f.t<=end+.01)
+    // Keep launches, strikes and landings at 60 Hz. Between those beats
+    // interpolation from 30 Hz bounds the cost of a longer flight.
+    const frames=a.filter((f,i)=>{
+      if(f.t<=start-LEAD-.05||f.t>end+1/60)return false
+      return launch===undefined||landing===undefined||i%2===0||f.events.length>0||
+        Math.abs(f.t-at)<.26||Math.abs(f.t-launch)<.16||Math.abs(f.t-landing)<.32||f.t>=end-1/60
+    })
     return {frames,start,end,...plan(frames,start,end,at,focus),focus,action,peak:at}
   }
 }
@@ -149,7 +186,7 @@ export class Playback {
     if(SECONDS-this.elapsed<.00001)this.elapsed=SECONDS
     const {take,game:g,effects}=this,frames=take.frames
     const u=this.angle.progress=clamp(this.elapsed/SECONDS)
-    const at=filmTime(take.start,take.end,u)
+    const at=filmTime(take.start,take.end,u,take.peak)
     const sounds:Signal[]=[]
     // Subsample independently of display rate so the particle emission rate
     // depends only on distance travelled during this clip.
