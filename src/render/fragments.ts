@@ -4,6 +4,54 @@ import { distantShadow, type SunAtlas } from './sun'
 
 const temp=new T.Object3D(), normal=new T.Vector3()
 const count=512
+
+// The rig (including the driver's head) and the camera are posed *after*
+// Effects.update. Use their render-time transforms, also in replay and photos.
+export const pilotClearance=`
+  uniform mat4 helmetFrame;
+  float clearPilot(vec3 eye,mat4 lens){
+    vec3 head=(lens*(helmetFrame*vec4(0.,.145,-.025,1.))).xyz;
+    if(head.z>-.65||eye.z<head.z-.38)return 1.;
+    vec2 offset=eye.xy*(-head.z/max(.1,-eye.z))-head.xy;
+    return smoothstep(.46,.73,length(offset));
+  }`
+
+// Shrink around the instance centre, never about the origin of the scene.
+// An angular cap limits larger clods before they reach the near fade. Use
+// the same viewing transform in the depth pass so their shadows follow.
+const clearance=`
+  #include <begin_vertex>
+  vec3 eye=(lensView*instanceMatrix[3]).xyz;
+  float depth=-eye.z;
+  float radius=max(length(instanceMatrix[0].xyz),max(length(instanceMatrix[1].xyz),length(instanceMatrix[2].xyz)));
+  float centre=1.-smoothstep(.09,.32,length(eye.xy)/max(.1,depth));
+  float visible=smoothstep(2.6+centre,4.6+1.6*centre,depth);
+  transformed*=visible*clearPilot(eye,lensView)*clamp(.014*depth/max(.001,radius),0.,1.);
+`
+
+// The ground asset is a low, partly buried slab. Recentre it on its mass
+// and restore volume before tumbling it. Keep the fracture planes, but
+// soften their normals towards the edges and expose paler mineral faces.
+function basalt(kit:T.Group){
+  const source=(kit.getObjectByName('Rock7') as T.Mesh).geometry
+  const geo=source.toNonIndexed().center().scale(.83,1.37,.94)
+  geo.computeVertexNormals()
+  const p=geo.getAttribute('position'),n=geo.getAttribute('normal')
+  const color=new T.BufferAttribute(new Float32Array(p.count*3),3)
+  const facet=new T.Vector3(),rand=randomSequence(32063)
+  for(let i=0;i<p.count;i+=3){
+    const shade=.78+.49*rand()
+    for(let j=i;j<i+3;j++){
+      normal.fromBufferAttribute(p,j).normalize()
+      facet.fromBufferAttribute(n,j).lerp(normal,.51).normalize()
+      n.setXYZ(j,facet.x,facet.y,facet.z)
+      color.setXYZ(j,shade,shade*.99,shade*.97)
+    }
+  }
+  geo.setAttribute('color',color)
+  return geo
+}
+
 class Chip {
   p=new T.Vector3()
   v=new T.Vector3()
@@ -27,20 +75,38 @@ export class Fragments {
   rng=randomSequence(81001)
   private live:Chip[]=[]
   private dirty=false
+  readonly helmetFrame:{value:T.Matrix4}
   constructor(scene:T.Scene,kit:T.Group,private course:Course,
-              private onBounce?:(p:T.Vector3,v:T.Vector3,size:number)=>void,atlas?:SunAtlas){
-    const geo=(kit.getObjectByName('Rock7') as T.Mesh).geometry
-    const mat=new T.MeshStandardMaterial({color:0x635f5c,roughness:1,flatShading:true})
-    if(atlas)mat.onBeforeCompile=s=>{
+              private onBounce:(p:T.Vector3,v:T.Vector3,size:number,impact:number,slope:T.Vector3)=>void,
+              atlas:SunAtlas,gravel:T.Texture){
+    const geo=basalt(kit)
+    const mat=new T.MeshStandardMaterial({color:0x858486,roughness:.92,vertexColors:true})
+    const depth=new T.MeshDepthMaterial({depthPacking:T.RGBADepthPacking})
+    const lensView={value:new T.Matrix4()}
+    const helmetFrame=this.helmetFrame={value:scene.getObjectByName('HelmetRig')!.matrixWorld}
+    const guard=pilotClearance+'\nuniform mat4 lensView;\n'
+    depth.onBeforeCompile=s=>{
+      Object.assign(s.uniforms,{lensView,helmetFrame})
+      s.vertexShader=guard+s.vertexShader.replace('#include <begin_vertex>',clearance)
+    }
+    mat.onBeforeCompile=s=>{
       // The local directional pass already shadows the moving instances.
       // Keep a clod in the distant dish's umbra outside that camera too.
-      Object.assign(s.uniforms,atlas.uniform)
-      const pos='varying vec3 clodPosition;\n'
-      s.vertexShader=pos+s.vertexShader.replace('#include <project_vertex>',`
+      Object.assign(s.uniforms,atlas.uniform,{lensView,helmetFrame,gravel:{value:gravel}})
+      const pos='varying vec3 clodPosition,chip;\n'
+      s.vertexShader=guard+pos+s.vertexShader.replace('#include <begin_vertex>',clearance).replace('#include <project_vertex>',`
         #include <project_vertex>
         clodPosition=(instanceMatrix*vec4(transformed,1.)).xyz;
+        chip=position;
       `)
-      s.fragmentShader=distantShadow+pos+s.fragmentShader.replace('#include <aomap_fragment>',`
+      s.fragmentShader=distantShadow+pos+'uniform sampler2D gravel;\n'+s.fragmentShader.replace('#include <color_fragment>',`
+        #include <color_fragment>
+        vec2 grainUV=chip.xy+chip.z*vec2(.43,-.65);
+        float grain=texture2D(gravel,grainUV*.034).r;
+        float band=dot(chip,vec3(.53,.81,-.27))+.33*(grain-.6);
+        float seam=1.-smoothstep(.012,.048+fwidth(band),abs(band-.21));
+        diffuseColor.rgb*=clamp(1.+2.1*(grain-.6)-.31*seam,.42,1.47);
+      `).replace('#include <aomap_fragment>',`
         #include <aomap_fragment>
         float key=occludedLight(clodPosition+vec3(0.,.083,0.));
         reflectedLight.directDiffuse*=key;
@@ -49,6 +115,8 @@ export class Fragments {
       `)
     }
     const mesh=this.mesh=new T.InstancedMesh(geo,mat,count)
+    mesh.customDepthMaterial=depth
+    mesh.onBeforeRender=mesh.onBeforeShadow=(_renderer,_object,camera)=>{lensView.value=camera.matrixWorldInverse}
     mesh.instanceMatrix.setUsage(T.DynamicDrawUsage)
     mesh.setColorAt(0,new T.Color())
     mesh.instanceColor!.setUsage(T.DynamicDrawUsage)
@@ -68,11 +136,9 @@ export class Fragments {
     const b=this.pool[this.index++%count],rand=this.rng
     if(b.born<0)this.live.push(b)
     b.born=b.last=t;b.bounced=false;b.size=size
-    b.p.copy(p);b.p.y+=size*.62
-    // Flaky chips, angular splinters and stockier stones have different
-    // silhouettes. Keep the same albedo when the live instance list compacts.
-    b.shape.set(.78+rand()*.79,.32+rand()*.73,.51+rand()*.69)
-    const shade=.29+rand()*.61
+    b.p.copy(p);b.p.y+=size*.78
+    b.shape.set(.82+rand()*.38,.76+rand()*.34,.79+rand()*.35)
+    const shade=.42+rand()*.47
     b.shade.setRGB(shade,shade*.995,shade*.978)
     b.spin.set((rand()-.5)*32,(rand()-.5)*25,(rand()-.5)*41)
     b.rotation.set(rand()*6.28,rand()*6.28,rand()*6.28)
@@ -86,18 +152,20 @@ export class Fragments {
     b.v.y*=1-.31*mass
     b.spin.multiplyScalar(1.28-.65*mass)
   }
-  touchdown(p:T.Vector3,t:number,carry:T.Vector3,fan:T.Vector3,across:T.Vector3,power:number,force:number){
-    const rand=this.rng,n=Math.floor(force*(1.8+rand()*2.7)+rand())
+  touchdown(p:T.Vector3,t:number,carry:T.Vector3,fan:T.Vector3,across:T.Vector3,up:T.Vector3,power:number,force:number){
+    const rand=this.rng,n=Math.floor(force*(.92+rand()*1.7)+rand())
     for(let i=0;i<n;i++){
-      const mass=rand()**2
-      const b=this.spawn(p,t,.019+(.021+.029*force)*mass)
-      b.p.addScaledVector(across,(rand()-.5)*.19).addScaledVector(fan,.14+.11*rand())
-      b.p.y=this.course.h(b.p.x,-b.p.z)+.024+b.size*.62
-      b.shape.y*=.79
-      const reach=power*(.61+rand()*.54)*(1.-mass*.42)
-      b.v.set(carry.x,0,carry.z).multiplyScalar(.17+.38*rand())
-        .addScaledVector(fan,reach).addScaledVector(across,reach*(rand()-.5)*.46)
-      b.v.y=.3+reach*(.15+.39*rand())
+      // A few stones caught in a grouser leave the rotating shoulder with
+      // more forward momentum. Most of the loose gravel skips low behind it.
+      const lifted=force>.56&&rand()<.34
+      const mass=lifted?.28+.72*rand()**1.6:rand()**2.4
+      const b=this.spawn(p,t,.019+Math.min(.071,.029+.026*force)*mass)
+      b.p.addScaledVector(across,(rand()-.5)*.19).addScaledVector(fan,(lifted?.23:.14)+.11*rand())
+      b.p.y=this.course.h(b.p.x,-b.p.z)+.018+b.size*.78
+      const reach=power*(.68+rand()*.57)*(1.-mass*.42)
+      b.v.copy(carry).multiplyScalar(lifted?.81+.17*rand():.26+.41*rand())
+        .addScaledVector(fan,reach).addScaledVector(across,reach*(rand()-.5)*.53)
+        .addScaledVector(up,(lifted?1.32:.23)+reach*(.16+.44*rand()))
       b.spin.multiplyScalar(1.63-.83*mass)
     }
   }
@@ -125,7 +193,7 @@ export class Fragments {
       b.p.addScaledVector(b.v,dt)
       b.p.y-=.5*GRAVITY*dt*dt
       b.v.y-=GRAVITY*dt
-      const {x,z}=b.p, floor=this.course.h(x,-z)+.52*b.size
+      const {x,z}=b.p, floor=this.course.h(x,-z)+.73*b.size
       if(t-b.born>5.6||(b.p.y<=floor&&b.bounced)){
         b.born=-10
         this.live[i]=this.live[this.live.length-1];this.live.pop()
@@ -142,7 +210,7 @@ export class Fragments {
       b.bounced=true
       b.v.addScaledVector(normal,impact*1.59).multiplyScalar(.56)
       b.spin.multiplyScalar(.56)
-      if(b.size>.039&&impact>.55)this.onBounce?.(b.p,b.v,b.size)
+      if(b.size>.031&&impact>.48)this.onBounce(b.p,b.v,b.size,impact,normal)
     }
     if(draw)this.sync()
   }
