@@ -104,5 +104,56 @@
       "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_halo_mcc_still_1.jpg",
       "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/976730/ss_62bbd86f4735893ef6cd53206cf8c93f87eb86ec.1920x1080.jpg?t=1791569963"
     }
+  ],
+  "videos": [
+    {
+      "tag": "nasa_apollo_surface",
+      "source": "NASA",
+      "title": "KSC-04-S-00378",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/nasa_apollo_surface.mp4",
+      "url": "http://images-assets.nasa.gov/video/ksc_112904_why_kennedy/ksc_112904_why_kennedy~mobile.mp4"
+    },
+    {
+      "tag": "aaa_mad_max_gameplay",
+      "source": "Steam",
+      "title": "Gameplay Overview",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_mad_max_gameplay.mp4",
+      "url": "https://video.akamai.steamstatic.com/store_trailers/234140/35003/c31a798d65cb6a97ae6bd8fe5814b46cc4c077e0/1750491130/hls_264_master.m3u8?t=1447373614"
+    },
+    {
+      "tag": "aaa_starfield_gameplay",
+      "source": "Steam",
+      "title": "Free Lanes Update",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_starfield_gameplay.mp4",
+      "url": "https://video.akamai.steamstatic.com/store_trailers/1716740/1715467803/6c43957e8c847d5445cfd951f9ca1b0e3176b79d/1773679572/hls_264_master.m3u8?t=1775574003"
+    },
+    {
+      "tag": "nasa_apollo15_hadley",
+      "source": "NASA",
+      "title": "NASA Moon Base: Rovers and Lunar Terrain Vehicles (October 2026 Update)",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/nasa_apollo15_hadley.mp4",
+      "url": "http://images-assets.nasa.gov/video/Moon_Base_Update-Oct-Lunar_Rovers/Moon_Base_Update-Oct-Lunar_Rovers~medium.mp4"
+    },
+    {
+      "tag": "aaa_deliver_us_the_moon_gameplay",
+      "source": "Steam",
+      "title": "Launch Trailer",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_deliver_us_the_moon_gameplay.mp4",
+      "url": "https://video.akamai.steamstatic.com/store_trailers/428660/246928/ff65e246807cbb620311562f00e53c620f1e4a20/1751282975/hls_264_master.m3u8?t=1570715487"
+    },
+    {
+      "tag": "aaa_forza_horizon_5_gameplay",
+      "source": "Steam",
+      "title": "Forza Horizon 5 Accolades Trailer",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_forza_horizon_5_gameplay.mp4",
+      "url": "https://video.akamai.steamstatic.com/store_trailers/1551360/442268/66eddb8cdf196bf7c8d9bb8e8895bd7f60133cc1/1750700745/hls_264_master.m3u8?t=1647525311"
+    },
+    {
+      "tag": "aaa_returnal_gameplay",
+      "source": "Steam",
+      "title": "Accolades Trailer",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_returnal_gameplay.mp4",
+      "url": "https://video.akamai.steamstatic.com/store_trailers/1649240/538628/08e41475fdd2b85c934038cda45b9edf1881a4a7/1750716874/hls_264_master.m3u8?t=1676476629"
+    }
   ]
 }
