@@ -1,8 +1,8 @@
 import * as T from 'three'
 import { ARENA_COOLDOWN } from '../simulation/arena'
-import { RIDE } from '../simulation/buggy'
+import { RADIUS,RIDE } from '../simulation/buggy'
+import { WARN,type Encounter } from '../simulation/encounter'
 import { clamp, damp, smooth } from '../simulation/course'
-import type { Encounter } from '../simulation/encounter'
 import { accent } from '../palette'
 
 const local=new T.Vector3(),angles=new T.Euler(0,0,0,'YXZ')
@@ -20,7 +20,7 @@ export class Cockpit {
   private surface=document.createElement('canvas')
   private ctx=this.surface.getContext('2d')!
   private lcd=new T.CanvasTexture(this.surface)
-  private display=glass(.397,.127,this.lcd,1.66)
+  private display=glass(.397,.127,this.lcd,1.28)
   private rear=new T.PerspectiveCamera(42,3.54,.21,2700)
   private reflection=new T.WebGLRenderTarget(496,140,{type:T.HalfFloatType})
   private mirrors=[-1,1].map(s=>{
@@ -44,13 +44,18 @@ export class Cockpit {
   private swing=0
   private glance=0
   private glanceTarget=0
+  private reach=0
+  private lastSpeed=0
+  private braking=0
   private roll=0
   private active=false
   private still=false
   constructor(hero:T.Group,renderer:T.WebGLRenderer){
     if(!renderer.extensions.has('EXT_color_buffer_float'))this.reflection.texture.type=T.UnsignedByteType
-    this.surface.width=556;this.surface.height=178
+    this.surface.width=834;this.surface.height=267
+    this.ctx.scale(1.5,1.5)
     this.lcd.colorSpace=T.SRGBColorSpace
+    this.lcd.anisotropy=Math.min(4,renderer.capabilities.getMaxAnisotropy())
     this.display.position.set(0,1.397-RIDE+.0197*Math.sin(panelAngle),-.697+.0197*Math.cos(panelAngle))
     this.display.rotation.x=-panelAngle
     this.helmet=hero.getObjectByName('HelmetRig') as T.Mesh
@@ -68,7 +73,10 @@ export class Cockpit {
     renderer.render(scene,camera)
     this.select(false)
   }
-  reset(){this.lastMirror=this.lastDial=-1;this.lean=this.tilt=this.swing=this.roll=this.glance=this.glanceTarget=0}
+  reset(){
+    this.lastMirror=this.lastDial=-1
+    this.lean=this.tilt=this.swing=this.roll=this.glance=this.glanceTarget=this.reach=this.braking=this.lastSpeed=0
+  }
   select(active:boolean,still=false){
     if(active===this.active&&still===this.still)return false
     this.active=active;this.still=still
@@ -79,7 +87,7 @@ export class Cockpit {
     this.reset()
     return true
   }
-  private draw(g:Encounter,pitch:number,roll:number){
+  private draw(g:Encounter,pitch:number,roll:number,reduced=false){
     const p=g.player,a=g.arena,c=this.ctx
     const speed=Math.round(Math.hypot(p.vel.x,p.vel.z)*3.6)
     const label=(value:string,x:number,y:number,size:number,tint=cyan,large=false)=>{
@@ -91,43 +99,84 @@ export class Cockpit {
       c.beginPath();c.moveTo(x1,y1);c.lineTo(x2,y2)
       c.lineWidth=width;c.strokeStyle=color;c.stroke()
     }
+    const gauge=(x:number,y:number,w:number,h:number,fraction:number,tint:string,count=10)=>{
+      const step=w/count
+      for(let i=0;i<count;i++){
+        c.fillStyle='#1b414e';c.fillRect(x+i*step,y,step-3,h)
+        c.fillStyle=tint;c.fillRect(x+i*step,y,(step-3)*clamp(fraction*count-i),h)
+      }
+    }
+    const local=g.mode!=='private',boost=g.boosting
     const shade=c.createLinearGradient(0,0,48,178)
-    shade.addColorStop(0,'#020912');shade.addColorStop(1,'#0f2229')
+    shade.addColorStop(0,'#020811');shade.addColorStop(1,'#091e29')
     c.fillStyle=shade;c.fillRect(0,0,556,178)
-    for(const x of [172,377])line(x,24,x,152,2,'#285967')
-    label((p.speed<-.37?'−':'')+String(speed).padStart(2,'0'),85,69,118,white,true)
-    label('KM/H',85,141,24)
-    // The horizon is tied to chassis attitude. The four corner blocks go
-    // dark as each tyre loses contact with the ground.
+    for(const x of [169,381])line(x,19,x,159,2,'#285967')
+    label((p.speed<-.37?'−':'')+String(speed).padStart(2,'0'),84,local?53:70,local?102:116,white,true)
+    label('KM/H',84,local?115:142,22)
+    if(local){
+      c.save()
+      if(boost){c.shadowColor='#47eaff';c.shadowBlur=12}
+      label('OVR',33,150,23,boost?white:g.boostCharge>.05?cyan:'#7495a4')
+      gauge(61,143,99,14,g.boostCharge,boost?white:cyan,8)
+      c.restore()
+    }
+    // A five-degree pitch ladder rolls with the horizon. The orange
+    // datum stays bolted to the panel while the bank index moves.
     c.save()
-    c.beginPath();c.arc(274,89,70,0,2*Math.PI);c.clip()
-    c.translate(274,89);c.rotate(-roll);c.translate(0,clamp(pitch*202,-55,55))
-    c.fillStyle='#13303b';c.fillRect(-94,-155,188,155)
-    line(-87,0,-21,0,4,cyan);line(21,0,87,0,4,cyan)
-    for(let j=-3;j<=3;j++){
+    c.translate(275,89)
+    c.beginPath();c.arc(0,0,65,0,2*Math.PI);c.clip()
+    c.rotate(-roll);c.translate(0,clamp(pitch*180,-61,61))
+    c.fillStyle='#153848';c.fillRect(-94,-155,188,155)
+    line(-87,0,-22,0,3,cyan);line(22,0,87,0,3,cyan)
+    for(let j=-7;j<=7;j++){
       if(!j)continue
-      const w=j%2?12:24
-      line(-w,j*15,w,j*15,2,'#659ca9')
+      const w=j%2?10:21,y=j*Math.PI*5
+      line(-w,y,w,y,2,'#80b7c5')
+      if(j%2===0)for(const sign of [-1,1])line(w*sign,y,w*sign,y-Math.sign(j)*5,2,'#80b7c5')
     }
     c.restore()
-    for(const i of [-1,1]){
-      line(274+i*47,89,274+i*19,89,6,accent)
-      line(274+i*19,89,274,100,6,accent)
+    c.save();c.translate(275,89)
+    for(let i=-4;i<=4;i++){
+      c.save();c.rotate(i*Math.PI/18)
+      line(0,-79,0,i%3?-73:-68,2.4,i?cyan:white);c.restore()
     }
+    c.save();c.rotate(-roll)
+    line(-5,-57,0,-64,3,white);line(0,-64,5,-57,3,white);c.restore()
+    for(const i of [-1,1]){
+      line(i*42,0,i*17,0,6,accent)
+      line(i*17,0,0,10,6,accent)
+    }
+    c.restore()
+    // Match the hub limits in Buggy.sync (122 mm droop, 215 mm bump).
+    // Each column is read from its own rendered hub, including in a replay.
     for(const [i,tire] of p.corners.entries()){
-      c.fillStyle=tire.touching?cyan:'#1b3842'
-      c.fillRect(i%2?346:191,i<2?21:132,12,25)
+      const x=i%2?353:182,y=i<2?24:99
+      const travel=clamp((tire.y-(RADIUS-RIDE)+.122)/.337)
+      c.fillStyle='#183e4b';c.fillRect(x,y,15,55)
+      c.fillStyle=tire.touching?(travel>.86?warning:cyan):'#658896'
+      c.fillRect(x,y+52-travel*52,15,3+travel*52)
+      for(let j=1;j<5;j++)line(x,y+11*j,x+15,y+11*j,2,'#04121e')
+      line(x-3,y+35,x+18,y+35,2,white)
     }
     const low=g.energy<=20||!!a?.drag[0]
     const value=a?(a.carrier===0?'IN':a.carrier===1?'OUT':'—'):g.energy+'%'
-    label(a?'GATE '+(a.gateIndex?'B':'A'):'CELL',466,34,24)
-    label(value,466,88,69,low?warning:white,true)
+    const incoming=g.warning>0||g.flash>0||g.hitFlash>0
+    if(incoming){
+      const urgent=g.warning<.37
+      const tint=urgent?'#ff4931':'#ffac4e'
+      c.save()
+      if(!reduced)c.globalAlpha=.79+.21*Math.cos(g.elapsed*(urgent?21:13))
+      gauge(395,9,148,8,1-clamp(g.warning/WARN),tint)
+      label(g.hitFlash>0?'HIT':g.warning>0?'LOCK':'PULSE',468,34,25,tint)
+      c.restore()
+    }else label(a?'GATE '+(a.gateIndex?'B':'A'):'CELL',468,31,24)
+    label(value,468,83,69,low?warning:white,true)
     const fraction=a?clamp(1-g.cooldown/ARENA_COOLDOWN):g.energy/100
-    for(let i=0;i<10;i++){
-      c.fillStyle=fraction*10>i+.13?(low?warning:accent):'#25424a'
-      c.fillRect(397+i*14,135,10,14)
-    }
-    c.fillStyle='#03091130'
+    if(g.combo>1){
+      label('×'+Math.min(8,g.combo),422,144,31,cyan)
+      gauge(457,138,87,12,a?fraction:g.comboTimer/5.5,a?accent:cyan,7)
+    }else gauge(396,136,148,14,fraction,low?warning:accent)
+    c.fillStyle='#0309111e'
     for(let j=0;j<178;j+=4)c.fillRect(0,j,556,1)
     this.lcd.needsUpdate=true
   }
@@ -180,12 +229,16 @@ export class Cockpit {
       coating.dispose();probe?.dispose();gen.dispose()
     }
   }
-  frame(g:Encounter,dt:number,cam:T.PerspectiveCamera,renderer:T.WebGLRenderer,scene:T.Scene,reduced:boolean,scale:number){
+  frame(g:Encounter,dt:number,cam:T.PerspectiveCamera,renderer:T.WebGLRenderer,scene:T.Scene,reduced:boolean,scale:number,
+    dip:number,thrust:number,impact:number){
     const p=g.player,t=g.elapsed+g.outro
     angles.setFromQuaternion(p.q,'YXZ')
     const first=this.lastDial<0
     const speed=clamp(Math.abs(p.speed)/17)
     const neck=reduced?0:1
+    const decel=first||dt<=0?0:clamp((this.lastSpeed-p.speed)/(dt*9))*clamp(p.speed*.25)
+    this.lastSpeed=p.speed
+    this.braking=damp(this.braking,decel*neck,decel>this.braking?12:6,dt)
     const pitch=angles.x,bank=angles.z
     this.tilt=first?pitch:damp(this.tilt,pitch,10,dt)
     this.roll=first?bank:damp(this.roll,bank,8,dt)
@@ -195,28 +248,36 @@ export class Cockpit {
     // Shift across the seat as the view turns, keeping the instruments in reach.
     // Filter the movement twice so a moment of cover never jerks the camera.
     const other=g.rival
-    let look=0
+    let look=0,reach=0
     if(!reduced&&other.active&&!g.hidden){
       const dx=other.x-p.x,ds=other.s-p.s
       const distance=Math.hypot(dx,ds)
       const side=dx*Math.cos(p.heading)-ds*Math.sin(p.heading)
       const ahead=dx*Math.sin(p.heading)+ds*Math.cos(p.heading)
       const a=Math.atan2(side,ahead),arc=Math.abs(a)
-      look=Math.sign(a)*smooth(.23,.54,arc)*smooth(1.77,1.14,arc)*smooth(3.9,8.7,distance)*smooth(59,25,distance)
+      look=Math.sign(a)*smooth(.18,.61,arc)*smooth(1.78,1.23,arc)*smooth(2.7,7.2,distance)*smooth(59,25,distance)
+      // The forward post crosses the sightline near 52 degrees. Lean
+      // forward when looking through the windscreen and ease back once
+      // the target passes into the side window.
+      reach=.076*Math.tanh((.91-arc)/.115)
     }
-    this.glanceTarget=damp(this.glanceTarget,look,8.2,dt)
-    this.glance=damp(this.glance,this.glanceTarget,6.9,dt)
-    const offset=this.glance*neck,reach=Math.abs(offset)
-    const bump=neck*(.014*p.shock+.003*Math.sin(t*2.14)+p.ground*speed*.00043*Math.sin(t*41))
-    cam.position.copy(p.pos).add(local.set(this.lean-.123*offset,1.831-RIDE-bump+.059*reach,-.048-.113*reach).applyQuaternion(p.q))
+    this.glanceTarget=damp(this.glanceTarget,look,12,dt)
+    this.glance=damp(this.glance,this.glanceTarget,9.1,dt)
+    this.reach=damp(this.reach,reach,14,dt)
+    const offset=this.glance*neck,turn=Math.abs(offset)
+    const kick=thrust*(g.boosting?.018+.045*g.boostSurge:.008)
+    const nod=this.braking*.043+dip*.088+impact*.015
+    const bump=neck*(.026*p.shock+.003*Math.sin(t*2.14)+p.ground*speed*.00051*Math.sin(t*41))
+    cam.position.copy(p.pos).add(local.set(this.lean-(.123+this.reach*.6)*offset,
+      1.831-RIDE-bump+.059*turn-.76*nod,-.048-(.113+this.reach)*turn-.62*nod+kick*.67).applyQuaternion(p.q))
     // Gentle horizon compensation with a limit. When climbing a steep
     // bank or rolling, the camera must remain inside the helmet's opening.
     const up=pitch+clamp(this.tilt*.6-pitch,-.076,.076)
     const roll=bank+clamp(this.roll*.59-bank,-.12,.12)
-    cam.rotation.set(up-.27-bump*.45-.083*reach,-p.heading-this.swing-.155*offset,roll,'YXZ')
-    cam.fov=71+speed*2.6*neck+2.35*reach+smooth(1.5,.56,cam.aspect)*22
+    cam.rotation.set(up-.27-bump*.45-.069*turn+kick-nod,-p.heading-this.swing-.266*offset,roll,'YXZ')
+    cam.fov=71+speed*2.6*neck+2.35*turn+5.5*thrust+smooth(1.5,.56,cam.aspect)*22
     if(first||t<this.lastDial||t-this.lastDial>=.046){
-      this.draw(g,pitch,bank);this.lastDial=t
+      this.draw(g,pitch,bank,reduced);this.lastDial=t
     }
     if(this.lastMirror<0||t<this.lastMirror||t-this.lastMirror>=(scale<1?.09:1/24)){
       this.reflect(g,renderer,scene);this.lastMirror=t
