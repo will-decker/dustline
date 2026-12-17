@@ -145,6 +145,11 @@ export class Hud{
   draw(g:Encounter,st:Stage,aim:Vector2,locked:boolean,freeAim:boolean){
     const {w,h,ctx:c}=this
     const p=g.player,r=g.rival,t=g.elapsed
+    // Leave the reticle, attack bearing and driving instruments at full
+    // contrast. Ease the timing and route furniture back after contact.
+    const focus=Math.max(smooth(.09,.48,p.air),this.contactForce*(1-smooth(.12,.69,t-this.contactAt)),
+      smooth(0,.23,g.hitFlash),smooth(.12,.33,g.hitMark),.65*g.boostSurge)
+    const peripheral=1-.44*focus
     const compact=w<850,margin=compact?22:39,y=compact?34:46
     const text=(s:string,x:number,y:number,size=13,fill=paper,align:CanvasTextAlign='left',font=mono,weight=500)=>{
       c.font=weight+' '+size+'px '+font
@@ -161,7 +166,8 @@ export class Hud{
       c.beginPath();c.arc(x,y,radius,start,start+fraction*TAU);c.lineWidth=weight;c.strokeStyle=tint;c.stroke()
     }
     c.clearRect(0,0,w,h)
-    c.fillStyle=this.wash;c.fillRect(0,0,w,h)
+    c.globalAlpha=1-.28*focus
+    c.fillStyle=this.wash;c.fillRect(0,0,w,h);c.globalAlpha=1
     if(st.seated)this.visor(t,st.film.reduced)
     if(g.boosting&&!st.film.reduced)this.speedLines(t,smooth(9,22,p.speed))
     c.shadowColor='#000c';c.shadowBlur=3.7*this.scale;c.shadowOffsetY=this.scale
@@ -180,7 +186,7 @@ export class Hud{
       const x=margin+i*28
       c.fillRect(x,y+17,24,5)
     }
-    c.globalAlpha=1
+    c.globalAlpha=peripheral
     const dx=dest.x-p.x
     text(g.mode==='quick'?'RELAY 06':['CHECKPOINT  01','DISH CRATER','RELAY 06'][g.sector],xRight,y-3,12,mist,'right')
     if(g.mode==='chase'&&!compact){
@@ -192,6 +198,7 @@ export class Hud{
       }
     }
     text(d+' m',xRight,y+17,18,paper,'right')
+    c.globalAlpha=1
     // Point at the actual gate on the last bend. Out of frame the marker
     // remains on the matching edge, indicating which way to recover.
     object.copy(st.set.gate)
@@ -263,7 +270,7 @@ export class Hud{
       if(!compact||!this.touch){
         const radius=compact?49:72
         const cx=w-margin-radius,cy=h-radius-(this.touch?123:34)
-        c.save();c.shadowBlur=0
+        c.save();c.shadowBlur=0;c.globalAlpha=peripheral
         c.beginPath();c.arc(cx,cy,radius,0,TAU);c.fillStyle='rgba(2,6,9,.56)';c.fill()
         meter(cx,cy,radius,'#ffffff68',1.25);meter(cx,cy,radius*.53,'#ffffff21',1)
         c.translate(cx,cy);c.rotate(-p.heading)
@@ -322,7 +329,11 @@ export class Hud{
         if(!small||this.touch)text(Math.round(g.boostCharge*100)+'%',margin+width,y0+11,small?10:12,tint,'right')
       }
     }
-    if(!arena&&(!this.touch||!compact))text(chrono(t),w-margin,y0+2,16,paper,'right')
+    if(!arena&&(!this.touch||!compact)){
+      c.globalAlpha=peripheral
+      text(chrono(t),w-margin,y0+2,16,paper,'right')
+      c.globalAlpha=1
+    }
     const screenR=object.copy(r.pos)
     screenR.y+=.56;screenR.project(st.camera)
     const ex=(screenR.x+.0)*w*.5+w*.5,ey=(1-screenR.y)*h*.5
@@ -414,7 +425,9 @@ export class Hud{
     }else if(p.s>=732&&p.s<782&&p.x<2&&speed<50&&p.air>.14){
       cue('At touchdown    /    Trench  →',mid,base,ice,compact?12:14)
     }else if(steadiest){
-      cue('Steady aim   /   '+p.air.toFixed(1)+' s',mid,base,ice)
+      c.globalAlpha=peripheral
+      cue(st.seated?'Steady aim':'Steady aim   /   '+p.air.toFixed(1)+' s',mid,base,ice)
+      c.globalAlpha=1
     }else if(g.hidden&&g.route==='basin'){
       cue('In cover',mid,base,ice)
     }else if(d<93&&d>8){
@@ -441,14 +454,14 @@ export class Hud{
       text(title,margin+11,row,size,tint)
       c.restore();row+=26
     }
-    if(this.splitUntil>t)badge(this.split,this.splitColor,smooth(0,.25,this.splitUntil-t))
-    if(this.skillUntil>t)badge(this.skill,ice,smooth(0,.18,this.skillUntil-t))
+    if(this.splitUntil>t)badge(this.split,this.splitColor,peripheral*smooth(0,.25,this.splitUntil-t))
+    if(this.skillUntil>t)badge(this.skill,ice,(1-.24*focus)*smooth(0,.18,this.skillUntil-t))
     if(g.combo>1){
-      const hot=t-this.comboAt<.32&&!st.film.reduced
+      const hot=t-this.comboAt<.32&&!st.film.reduced&&focus<.4
       // Scoring caps the multiplier at eight even on longer chains.
-      badge('COMBO ×'+Math.min(8,g.combo)+'  /  '+g.styleScore,hot?paper:ice,smooth(0,.3,g.comboTimer),g.comboTimer/5.5)
+      badge('COMBO ×'+Math.min(8,g.combo)+'  /  '+g.styleScore,hot?paper:ice,peripheral*smooth(0,.3,g.comboTimer),g.comboTimer/5.5)
     }
-    if(this.until>t)badge(this.flash.toUpperCase(),this.color,smooth(0,.22,this.until-t))
+    if(this.until>t)badge(this.flash.toUpperCase(),this.color,(g.hitFlash>0?1:peripheral)*smooth(0,.22,this.until-t))
     if(arena&&arena.shield[0]>.02)badge('SHIELD  '+shieldTime(arena.shield[0])+' S',ice,1)
     if(freeAim||!this.touch){
       const x=(aim.x+1)*w*.5,y=(1-aim.y)*h*.5

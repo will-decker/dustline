@@ -20,7 +20,15 @@ const button=(id:string)=>byId(id) as HTMLButtonElement
 async function main(){
   const search=new URLSearchParams(location.search),manual=search.has('test')
   const audit=manual||search.has('audit')
+  const clean=search.has('clean')
   const touch=matchMedia('(pointer: coarse)').matches
+  if(clean){
+    // Follow the screen transition itself, including the first replay
+    // frame. Keep touch targets in place and the photo editor usable.
+    const style=document.createElement('style')
+    style.textContent=`body[data-screen=driving] #ui,body[data-screen=replay]:not(.editing) #ui{${touch?'opacity:0':'display:none'}}`
+    document.head.append(style)
+  }
   const canvas=byId('view') as HTMLCanvasElement
   const [maps,glb,kit,interceptor,deep]=await Promise.all([
     landscapeData(),model('meridian'),model('outpost'),model('interceptor'),model('deepspace'),RAPIER.init(),
@@ -93,7 +101,8 @@ async function main(){
     const inside=helmet&&(menu.screen==='driving'||menu.screen==='paused'||arrival)
     stage.frame(game,dt,title,playback?.angle,inside)
     if(menu.screen==='driving'){
-      hud.draw(game,stage,point,aim(),aimMoved)
+      const locked=aim()
+      if(!clean)hud.draw(game,stage,point,locked,aimMoved)
     }
   }
   const photo=new Photo(stage,()=>paint(0))
@@ -446,6 +455,7 @@ async function main(){
     if(auto>=0&&boostHeld())drive={...drive,boost:true}
     if(drive.throttle||drive.boost||auto>=0||queued||shoot)started=true
     if(!started)return
+    stage.throttle=drive.throttle
     const previousStop=game.hitstop
     game.step(drive)
     if(game.hitstop>previousStop&&!room&&!stage.film.reduced){
@@ -469,7 +479,9 @@ async function main(){
     }
     const shoot=(firing||queued)&&!hud.countdown&&game.cooldown<=0&&game.elapsed-lastShot>.28
     if(shoot){aim();lastShot=game.elapsed}
-    room.drive(input(),shoot?ray.ray:undefined,respawn)
+    const drive=input()
+    stage.throttle=drive.throttle
+    room.drive(drive,shoot?ray.ray:undefined,respawn)
     respawn=queued=false
   }
   function frame(dt:number,n:number,route=-1,shoot=false){
