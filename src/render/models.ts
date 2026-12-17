@@ -13,11 +13,127 @@ export async function model(name:string) {
 }
 // Each assembly shares a single material. Drive its finish from the same
 // recorded suspension and travel data in live play, replays and stills.
-const systems=new WeakMap<T.Material,T.Vector3>()
+type FinishState={mechanics:T.Vector3,weather:T.Vector3}
+const systems=new WeakMap<T.Material|Buggy,FinishState>()
+
+// The two vehicles use metre-scale assembly coordinates and the same
+// baked finish channels. Keep the marks attached as each part articulates.
+const chassisFinish=`
+      float x=abs(pn.x);
+      float underside=max(0.,-N.y);
+      float arch=smoothstep(.68,.94,x)*(1.-smoothstep(.42,.84,abs(abs(pn.z)-1.38)))
+                 *(1.-smoothstep(1.35,1.51,pn.y));
+      float primer=float(tag==0.&&finish.r>.26&&finish.r<.30&&base.r>base.g*3.);
+      float paint=max(primer,float(tag==1.||(tag==0.&&abs(finish.r-.18)<.01&&base.r>.55)));
+      float bolt=float(tag==0.&&finish.r>.89);
+      float webbing=float(tag==0.&&finish.r<.028&&finish.g>.83);
+      float fitting=float(tag==0.&&((finish.r>.8&&finish.r<.88)||abs(finish.r-.48)<.01));
+      float fin=float(tag==0.&&pn.z>1.878&&x<.323&&abs(pn.y-.766)<.134&&brushed>.5);
+
+      // The long barrel and recovery bar were baked from vertices inside
+      // their end fittings. Restore accessibility in the exposed middles.
+      vec2 barrel=pn.yz-vec2(1.345,1.277);
+      float cell=(1.-smoothstep(.65,.69,x))*(1.-smoothstep(.009,.028,abs(length(barrel)-.321)));
+      float strap=abs(x-.457);
+      float seam=1.-smoothstep(.002,.045,abs(strap-.063));
+      float latch=(1.-smoothstep(.073,.104,strap))*(1.-smoothstep(.083,.121,abs(pn.y-1.316)))
+                 *smoothstep(1.566,1.608,pn.z);
+      vec2 label=abs(vec2(pn.x,pn.y-1.333))-vec2(.348,.11);
+      float lip=(1.-smoothstep(.0,.04,abs(max(label.x,label.y))))*smoothstep(1.53,1.58,pn.z);
+      float socket=(1.-smoothstep(.009,.029,length(vec2(x-.319,abs(pn.y-1.332)-.075))))
+                   *smoothstep(1.57,1.625,pn.z);
+      float pocket=max(cell*max(seam,smoothstep(.59,.65,x)),max(lip,socket));
+      float openCell=cell*(1.-pocket)*float(tag==1.);
+      ao=mix(ao,max(ao,.59+.27*N.y),openCell);
+      float guard=smoothstep(1.89,1.95,pn.z)*(1.-smoothstep(.058,.093,abs(pn.y-.56)));
+      float rail=guard*(1.-smoothstep(.55,.64,x))*float(abs(finish.r-.53)<.01);
+      ao=max(ao,rail*(.74-.18*abs(N.y)));
+      ao=max(ao,webbing*(.49+.12*max(0.,N.z)));
+      float recess=1.-ao;
+      float fines=clamp(.79+1.46*(grime-dust)+1.94*(.594-dx),.12,1.59);
+      float shelter=recess*(.19+.24*underside+.12*abs(N.y)+.12*bolt)+.38*pocket;
+      float track=(.13*fade+.21*arch)*(.48+.53*underside+.74*recess);
+      coat=.46*coat+(.38+.62*systems.x)*track*fines+shelter*fines*(.64+.36*systems.x);
+      coat+=cell*(.14+.22*systems.x)*underside*fines;
+      // Fines kicked onto the recovery bar catch on its upper lip.
+      coat+=guard*(.051+.14*max(0.,N.y))*(.56+.44*systems.x)*fines;
+      coat*=mix(1.,.38,webbing);
+      coat*=mix(1.,.59,paint);
+      coat*=mix(1.,.22,float(tag>5.));
+
+      // Travel scours the leading edge and the tops of the fenders.
+      // The low-frequency patch controls where a much narrower cut opens
+      // through the primer. Limit its contrast before it becomes subpixel.
+      float grip=smoothstep(1.21,1.6,pn.y)*(1.-smoothstep(.48,.82,x))
+                 *(1.-smoothstep(.61,.97,abs(pn.z)));
+      float contact=max(latch,grip);
+      float rim=max(bevel,arch*max(0.,-N.z));
+      vec2 toolUV=arch>.24?vec2(pn.z+.19*pn.y,pn.x+.21*pn.y+.037*pn.z):
+                           vec2(pn.x+.16*pn.z,pn.y+.09*pn.z+.034*pn.x);
+      float cut=texture2D(soil,toolUV*vec2(.278,2.92)).r;
+      float scuff=1.-smoothstep(.18,.414,cut+.28*(dust-.57));
+      scuff*=1.-smoothstep(.011,.042,pixelSpan);
+      float abrasion=smoothstep(.41,.71,dust+.78*(grime-.58));
+      float chip=max(chipped*.77,scuff*(.21+.79*abrasion));
+      float exposed=max(paint,brushed)*(1.-.81*fin);
+      float stress=.37+.39*arch+.57*contact+.52*rim+.63*pocket;
+      chipped=clamp(chip*stress+rim*.49*max(0.,.8-grime),0.,1.)*exposed;
+      polished=max(polished*.57,clamp(.36*bolt+.28*contact+.49*rim+.72*scuff*abrasion,0.,1.)*exposed);
+      polished*=.51+.49*ao;
+      brushed=max(brushed,chipped);
+      coat*=1.-.82*max(polished,chipped);
+      // The anodised vanes are dark below the cut ends. The turned bolt
+      // heads and the copper fittings have different oxides and gloss.
+      base=mix(base,vec3(.067,.086,.106)+.147*abs(N.z),fin);
+      base=mix(base,base*vec3(.73,.84,.91),fitting*clamp(.36+recess+.6*(dust-grime),0.,1.));
+      brushedUV=mix(brushedUV,pn.yx+pn.z*vec2(.13,.19),fin);
+      if(webbing>.5){
+        vec2 weave=vec2(pn.x,barrel.y-.52*barrel.x)*1470.;
+        vec2 thread=sin(weave)*(1.-smoothstep(vec2(.57),vec2(3.),fwidth(weave)));
+        base*=1.+.21*thread.x*thread.y+.24*(grime-.58);
+      }
+`
+
+// Project the forty pressed petals onto the two axes used by the dish
+// builder. Wear follows the real, uneven ring spacing, including torn bays.
+const panelFinish=`
+        vec3 curved=vec3(pn.x,-pn.z,pn.y-14.);
+        vec2 plate=vec2(dot(curved,vec3(.85714,-.515084,0.)),dot(curved,vec3(.336912,.560648,.756415)));
+        brushedUV=plate*.28;
+        float r=length(plate);
+        float segment=atan(plate.y,plate.x)*6.366198+20.;
+        float j=floor(segment);
+        float lo=r<5.6?3.1:r<8.2?5.6:r<11.6?8.2:r<15.4?11.6:
+                 r<19.?15.4:r<22.3?19.:r<25.8?22.3:r<29.59?25.8:29.59;
+        float hi=r<5.6?5.6:r<8.2?8.2:r<11.6?11.6:r<15.4?15.4:
+                 r<19.?19.:r<22.3?22.3:r<25.8?25.8:r<29.59?29.59:34.;
+        float side=(.5-abs(fract(segment)-.5))*r*.15708;
+        float endDist=min(r-lo,hi-r);
+        float border=min(side-.026,endDist-.041);
+        float footprint=max(.001,length(fwidth(plate)));
+        float fine=1.-smoothstep(.036,.22,footprint);
+        float heat=fract(52.982*fract(j*.06711+lo*.389))-.5;
+        float wash=texture2D(soil,plate*vec2(.062,.017)).r;
+        float ribs=texture2D(soil,plate*vec2(.612,.037)).r;
+        float grain=texture2D(soil,plate*vec2(.172,.831)).r;
+        float joint=1.-smoothstep(.009,.123+footprint*.47,border);
+        joint*=1.-smoothstep(.117,.46,footprint);
+        float row=abs(fract((r-lo)*2.42)-.5)*.413;
+        float rivet=(1.-smoothstep(.014,.032+footprint*.43,length(vec2(side-.103,row))))*fine;
+        base*=vec3(1.)+heat*vec3(.132,.039,-.091);
+        base*=.50+.61*wash+.176*ribs+.114*grain;
+        base*=1.-.31*(1.-smoothstep(.23,.42,wash+.24*(ribs-.52)));
+        base*=1.-joint*(.143+.24*(1.-wash))+.22*rivet;
+        chipped=fine*min(1.,.34*chipped+1.-smoothstep(.15,.33,ribs*.46+grain*.31+wash*.23));
+        coat=clamp(.29*coat+.095*wash+.073*(1.-grain)+.19*joint,.0,.49);
+        polished=max(polished,rivet);
+        dent.x+=fine*.071*joint*sign(fract(segment)-.5);
+`
 export function hardware(powder:T.Texture,rival=false,charge?:{value:number},online?:{value:number},drive?:{value:number},atlas?:SunAtlas,boom?:{value:T.Vector4}){
   // One draw per rigid assembly. Surface channels come from the Blender bake.
   const mat=new T.MeshPhysicalMaterial({vertexColors:true,anisotropy:.48})
-  const state=new T.Vector3()
+  const vehicle=rival||!!charge
+  const state={mechanics:new T.Vector3(),weather:new T.Vector3()}
   systems.set(mat,state)
   mat.customProgramCacheKey=()=> (rival?'oxide':charge?'meridian':'porcelain')+(atlas?'-sun':'')
   mat.onBeforeCompile=(shader)=>{
@@ -28,7 +144,8 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
     shader.uniforms.charge=charge??{value:100}
     shader.uniforms.online=online??{value:0}
     shader.uniforms.drive=drive??{value:1}
-    shader.uniforms.systems={value:state}
+    shader.uniforms.systems={value:state.mechanics}
+    shader.uniforms.weather={value:state.weather}
     shader.uniforms.solar={value:SUN}
     shader.vertexShader=`attribute vec4 _surface;
     varying vec4 finish;
@@ -47,7 +164,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
     `)
     shader.fragmentShader=`
       ${atlas?distantShadow:''}
-      uniform vec3 enamel,systems,solar;
+      uniform vec3 enamel,systems,solar,weather;
       uniform vec4 boom;
       uniform sampler2D soil;
       uniform float charge, online, drive;
@@ -80,7 +197,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       float ao=finish.w;
       vec3 base=diffuseColor.rgb;
       float tag=floor(finish.b*255.+.5);
-      float foil=float(tag==0.&&finish.r>.7&&base.r>.34&&base.g>base.b*2.3)*smoothstep(.33,.61,base.r);
+      float foil=float(tag==0.&&finish.r>.7&&finish.r<.8&&base.r>.34&&base.g>base.b*2.3)*smoothstep(.33,.61,base.r);
       float gold=max(foil,float(tag==4.));
       float brushed=float(tag==5.|| (tag==0.&&finish.r>.57&&base.r>.105&&abs(base.b-base.r)<.085));
       float pixelSpan=length(fwidth(pn));
@@ -88,29 +205,26 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       float bevel=smoothstep(9.,58.,curvature)*(1.-smoothstep(.024,.087,pixelSpan));
       float polished=bevel*brushed*(.4+.75*dx);
       float striation=.55;
+      float soot=0.;
       vec2 dent=vec2(0.);
       if(tag==1.)base=enamel;
       float wear=texture2D(soil,t*vec2(.414,2.39)).r;
       float chipped=(1.-smoothstep(.14,.31,wear))*(1.-smoothstep(.52,.71,dust));
       float scratch=texture2D(soil,(pn.xz+pn.yy*vec2(.41,.8))*vec2(.95,6.1)).r;
       coat=clamp(coat*(1.36-.77*grime)+.037*(.6-scratch),0.,.68);
-      // Fine grey material settles in sheltered recesses and on the
-      // undersides of the fenders. Its coverage grows with distance driven.
-      float arch=smoothstep(.68,.94,abs(pn.x))*(1.-smoothstep(.41,.83,abs(abs(pn.z)-1.38)))
-                 *(1.-smoothstep(1.27,1.51,pn.y));
-      float deposit=(.14*fade+.21*arch)*(.61+.55*max(0.,-N.y)+.68*(1.-ao));
-      coat+=systems.x*deposit*clamp(.68+1.6*(grime-dust)+.45*dx,.13,1.5);
       vec2 brushedUV=vec2(pn.x+.48*pn.z,pn.y+.17*pn.z);
-      // Worn lug faces stay metallic. Powder builds on the shoulders
+      ${vehicle?chassisFinish:''}
+      // The driving faces wipe clean. Powder builds on the shoulders
       // and down in the recesses between the 38 rows of chevrons.
       if(tag==2.){
         float radius=length(pn.yz);
         float edge=smoothstep(.087,.166,abs(pn.x));
         float face=smoothstep(.518,.534,radius)*max(0.,dot(N.yz,pn.yz)/max(.01,radius));
         float fill=smoothstep(.31,.431,radius)*(1.-face);
-        coat=clamp((.047+(.33+.17*systems.x)*fill+.16*edge)*(.38+.6*grime+.25*dx-.29*dust),.02,.68);
-        base=mix(base,vec3(.161,.157,.149),.59*face);
-        chipped*=.15;
+        float packedDust=(.13+.25*systems.x)*fill*(.54+.72*(1.-ao))+.072*edge;
+        coat=clamp(.017+packedDust*clamp(.58+1.24*(grime-dust)+.61*(dx-.59),.17,1.36),.01,.48);
+        base=mix(base,vec3(.079,.077,.074),.67*face);
+        chipped=0.;
         ao*=.75+.25*face+.08*edge;
       }else if(tag==3.){
         // Woven insulation on the moving cuffs and pressure suit.
@@ -118,28 +232,18 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
         float fadeWeave=1.-smoothstep(1.4,4.,max(fwidth(w.x),fwidth(w.y)));
         float thread=texture2D(soil,t*1.56).r;
         base*=.91+.172*thread+.097*sin(w.x)*sin(w.y)*fadeWeave;
-        coat*=.44; chipped*=.093;
+        coat*=.36;chipped=0.;
+        dent.y+=.033*sin(w.x)*cos(w.y)*fadeWeave;
       }else if(tag==4.){
         coat*=.018;chipped=0.;ao=.94+ao*.06;
         base=vec3(.98,.55,.122);
       }else if(tag==5.){
-        // Aged aluminium skin on the dish, projected in the two axes of
-        // the bent reflector. Faint rolled bands and isolated damaged foil.
-        vec3 curved=vec3(pn.x,-pn.z,pn.y-14.);
-        vec2 plate=vec2(dot(curved,vec3(.857,-.515,0.)),dot(curved,vec3(.337,.560,.757)));
-        brushedUV=plate*.28;
-        float wash=texture2D(soil,plate*vec2(.062,.017)).r;
-        float ribs=texture2D(soil,plate*vec2(.612,.037)).r;
-        float grain=texture2D(soil,plate*vec2(.172,.831)).r;
-        base*=.447+.53*wash+.265*ribs+.16*grain;
-        base*=1.-.33*(1.-smoothstep(.23,.39,wash+.24*(ribs-.52)));
-        chipped=min(1.,.42*chipped+1.-smoothstep(.15,.29,ribs*.46+grain*.31+wash*.23));
-        coat=clamp(.35*coat+.11*wash+.08*(1.-grain),0.,.54);
+        ${vehicle?'':panelFinish}
       }
       if(brushed>.5){
-        striation=texture2D(soil,brushedUV*vec2(.094,3.8)).r;
-        base*=1.+.33*(striation-.55);
-        base=mix(base,vec3(.72,.736,.752),.34*polished);
+        striation=mix(.58,texture2D(soil,brushedUV*vec2(.094,3.8)).r,1.-smoothstep(.022,.15,pixelSpan));
+        base*=1.+.48*(striation-.58);
+        base=mix(base,vec3(.65,.691,.721),.39*polished);
         coat*=1.-.75*polished;
         dent.y=(striation-.55)*.089;
       }
@@ -149,20 +253,33 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
         vec2 fold=mat2(123.,-49.,38.,182.)*t;
         vec2 resolvable=1.-smoothstep(vec2(.68),vec2(2.9),fwidth(fold));
         vec2 slope=sin(fold+sin(fold.yx*.37)*1.68+(grime-.5)*2.4);
-        dent+=resolvable*(.64*slope+.36*clamp(slope*5.,-1.,1.))*(.0028+.172*foil);
-        dent+=resolvable*foil*vec2(scratch-dust,dx-grime)*.217;
+        dent+=resolvable*(.64*slope+.36*clamp(slope*5.,-1.,1.))*(.0028+.217*foil);
+        dent+=resolvable*foil*vec2(scratch-dust,dx-grime)*.272;
         coat*=1.-.8*foil;
         chipped*=1.-.82*foil;
-        base=mix(base,vec3(.964,.505,.072),foil*.75);
+        base=mix(base,vec3(.958,.463,.056),foil*.79);
       }
       coat=clamp(coat,0.,.68);
-      base=mix(base,vec3(.168,.162,.153),chipped*.77);
+      base=mix(base,vec3(.49,.512,.535),chipped*.93);
       if(base.r>base.g*3.&&base.g>.055&&finish.b<.01){
-        base.g*=.94; coat*=.69;
+        base.g*=.94; coat*=.87;
       }
-      diffuseColor.rgb=mix(base,vec3(.27,.258,.248),coat);
-      diffuseColor.rgb*=mix(.52+.34*grime+.42*dx,1.,gold*.92);
+      diffuseColor.rgb=mix(base,vec3(.297,.288,.271),coat);
+      diffuseColor.rgb*=mix(.506+.35*grime+.45*dx,1.,gold*.92);
       diffuseColor.rgb*=.78+.22*ao;
+      ${rival?`
+      // Exhaust from the two blanket boxes stains the adjacent fairings
+      // and travels aft in irregular bands. Do not dirty the optical markers.
+      float exhaust=1.-smoothstep(.118,.448,abs(x-.476));
+      exhaust*=smoothstep(.24,.706,pn.z)*(1.-smoothstep(.059,.626,abs(pn.y-1.223)));
+      float spill=smoothstep(.88,1.71,pn.z)*(1.-smoothstep(.07,.37,abs(pn.y-1.254)));
+      spill*=1.-smoothstep(.62,1.24,x);
+      float plume=texture2D(soil,vec2(pn.x+pn.y*.148+pn.z*.04,pn.z+pn.y*.81)*vec2(.68,.17)).r;
+      float trail=clamp(.46+1.65*(.59-plume)+1.32*(dust-grime),.08,1.);
+      float damage=weather.y;
+      soot=min(.83,damage*max(exhaust,spill*.67)*(.26+.93*trail))*float(tag<2.)*(1.-.61*foil);
+      diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.012,.01,.009),soot);
+      `:''}
       totalEmissiveRadiance=vColor.rgb*finish.b*7.9*drive*step(5.5,tag);
       if(finish.b>.195&&finish.b<.218){
         diffuseColor.rgb*=.037;
@@ -179,9 +296,8 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       // Hermes has twin exchangers behind the folded blankets, a bank of
       // nine rear radiator vanes, and louvres on each side. Drive already
       // encodes the stun waveform, shared with the existing warning lamps.
-      if(drive<.5){
+      if(damage>0.||drive<.5){
         float pulse=clamp((drive-.021)/.32,0.,1.);
-        float x=abs(pn.x);
         bool rear=abs(finish.r-.65)<.01&&pn.z>1.932&&x<.326&&abs(pn.y-.787)<.116;
         bool sides=abs(finish.r-.53)<.01&&x>.968&&x<1.028&&abs(pn.z)<.57&&abs(pn.y-.996)<.122;
         bool exchanger=abs(finish.r-.78)<.01&&abs(x-.428)<.257&&abs(pn.z-1.365)<.276&&abs(pn.y-1.196)<.042;
@@ -194,9 +310,12 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
           float arc=1.-smoothstep(.004,.016+min(.035,pixelSpan*.69),edge);
           float facing=rear?abs(N.z):sides?abs(N.x):abs(N.y);
           float heat=mix(.18,1.,facing)*(.33+.67*pow(.5+.5*cos(phase+v*25.),2.));
-          totalEmissiveRadiance+=(vec3(.032,.66,1.47)*heat+vec3(.55,3.86,7.62)*arc)*(.35+1.12*pulse);
+          float temp=damage*weather.z*(.24+.76*heat)*(1.-smoothstep(.004,.096,abs(v)));
+          // More heat escapes between the vanes than from the bright tips.
+          totalEmissiveRadiance+=vec3(1.25,.137,.018)*temp*mix(1.2,.38,facing);
+          if(drive<.5)totalEmissiveRadiance+=(vec3(.032,.66,1.47)*heat+vec3(.55,3.86,7.62)*arc)*(.35+1.12*pulse);
         }
-        if(tag>5.&&pn.y>2.)totalEmissiveRadiance+=vec3(.48,2.63,4.89)*(.51+1.18*pulse);
+        if(drive<.5&&tag>5.&&pn.y>2.)totalEmissiveRadiance+=vec3(.48,2.63,4.89)*(.51+1.18*pulse);
       }`:charge?`
       if(tag>5.&&pn.z>1.91&&vColor.r>.9){
         float tube=1.-smoothstep(.009,.034,abs(pn.y-.875));
@@ -206,13 +325,27 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
         totalEmissiveRadiance+=vec3(2.1,8.9,14.2)*systems.z;
       `:''}
     `).replace('#include <metalnessmap_fragment>',`
-      float metalnessFactor=mix(finish.r,.66,chipped*.45);
+      float metalnessFactor=mix(finish.r,.91,chipped);
       metalnessFactor=mix(metalnessFactor,.974,gold);
-      metalnessFactor=mix(metalnessFactor,.87,.71*polished)*(1.-coat);
+      metalnessFactor=mix(metalnessFactor,.87,.71*polished)*(1.-coat)*(1.-soot);
+      if(tag==2.)metalnessFactor=.024;
     `).replace('#include <roughnessmap_fragment>',`
       float roughnessFactor=finish.g+coat*.56+.32*(.59-grime)+.14*(.6-dx);
       roughnessFactor+=brushed*(.31*(.55-striation)-.12*polished);
-      roughnessFactor=mix(roughnessFactor,.205+.094*grime,foil);
+      ${vehicle?`
+      roughnessFactor=mix(roughnessFactor,clamp(.55+.34*coat+.19*(.62-grime)+.056*primer,.55,.75),paint);
+      roughnessFactor=mix(roughnessFactor,.24+.32*coat+.059*grime,bolt);
+      roughnessFactor=mix(roughnessFactor,.52+.24*coat+.14*(1.-grime),fitting);
+      roughnessFactor=mix(roughnessFactor,.43+.31*coat+.19*(.63-striation),fin);
+      roughnessFactor=mix(roughnessFactor,.15+.12*dx,max(chipped,.81*polished));
+      if(tag==2.)roughnessFactor=clamp(.875+.12*coat+.063*(1.-dx),.88,.96);
+      if(tag==3.||webbing>.5)roughnessFactor=clamp(.81+.13*finish.g+.12*(.58-grime),.79,.98);
+      `:`
+      // Suppress subpixel glints from the narrow diagonal feed cables.
+      roughnessFactor=max(roughnessFactor,.65*smoothstep(.036,.18,pixelSpan));
+      `}
+      roughnessFactor=mix(roughnessFactor,.191+.104*grime,foil);
+      roughnessFactor=mix(roughnessFactor,.93,soot);
       roughnessFactor=tag==4.?.057+grime*.023:clamp(roughnessFactor,.118,1.);
     `).replace('#include <normal_fragment_maps>',`
       #include <normal_fragment_maps>
@@ -241,9 +374,29 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       float grazing=pow(1.-clamp(dot(normal,geometryViewDir),0.,1.),3.);
       float earth=max(0.,dot(worldN,normalize(vec3(-.299,.232,-1.))));
       float shade=1.-smoothstep(.006,.17,dot(reflectedLight.directDiffuse,vec3(.213,.715,.072)));
+      ${vehicle?`
+      // Integrate the lower hemisphere. Sunlit ground is warm grey, the
+      // occluded part sees mostly cool earthlight. Leave the sky and the
+      // cast shadow itself alone, including the black beneath the tyres.
+      float ground=${atlas?'groundVisibility(globalPos,worldN,weather.x)':'1.'};
+      float down=max(0.,-worldN.y);
+      float hemisphere=.43+.57*down-.36*max(0.,worldN.y);
+      vec3 bounce=mix(vec3(.057,.071,.086),vec3(.179,.17,.154),ground);
+      bounce*=hemisphere*(.36+.64*ao)*(.49+.51*shade)*(1.-gold);
+      reflectedLight.indirectDiffuse+=bounce*material.diffuseContribution;
+      reflectedLight.indirectSpecular+=bounce*material.specularColorBlended*(.51+.42*material.roughness);
+      `:''}
       reflectedLight.indirectSpecular*=1.+.54*gold+.22*polished;
       reflectedLight.indirectSpecular+=ao*shade*grazing*(.23+.77*earth)*vec3(.026,.055,.091);
       reflectedLight.indirectSpecular+=ao*grazing*gold*vec3(.102,.06,.017);
+    `).replace('#include <opaque_fragment>',`
+      #include <opaque_fragment>
+      // The opaque HDR target has a spare channel. Preserve vehicle
+      // silhouettes through the shutter, and flag distant fine structure
+      // for a small antialias resolve. MSAA integrates partial coverage.
+      #ifndef TONE_MAPPING
+        gl_FragColor.a=${vehicle?'0.':'1.-.5*smoothstep(.038,.146,pixelSpan)'};
+      #endif
     `)
   }
   return mat
@@ -261,7 +414,7 @@ export class Rig {
   private hands:(T.Object3D|undefined)[]
   private head?:T.Object3D
   private whip?:T.Object3D
-  private state?:T.Vector3
+  private state?:FinishState
   private flex=0
   private whipSpeed=0
   private lastVel=0
@@ -283,14 +436,22 @@ export class Rig {
   reset(){
     // Photo scrubbing resets the moving fittings *after* pose(). Keep
     // that frame's tyre deposits and brake load when reposing the driver.
-    if(this.state)this.state.z=0
+    if(this.state)this.state.mechanics.z=0
     this.head?.rotation.set(0,0,0)
     for(const h of this.hands)h?.rotation.set(0,0,0)
     this.whip?.rotation.set(0,0,0)
     this.flex=this.whipSpeed=this.lastVel=0
   }
   fittings(g:Encounter,dt:number,t:number,title:boolean){
-    if(this.state)this.state.z=smooth(0,.13,g.fireFlash)
+    if(this.state)this.state.mechanics.z=smooth(0,.13,g.fireFlash)
+    // Both rigs have been posed. Use recorded hits and encounter time so a
+    // rewind or a photograph reproduces the same scorch and vent flicker.
+    const enemy=systems.get(g.rival)
+    if(enemy){
+      const phase=g.elapsed
+      enemy.weather.y=g.rivalDamage
+      enemy.weather.z=.77+.16*Math.sin(phase*17)+.07*Math.sin(phase*41)
+    }
     if(!this.head||!this.whip)return
     const p=g.player,r=g.rival
     const deflection=.162*p.steer
@@ -339,8 +500,10 @@ export class Rig {
       spring.quaternion.setFromUnitVectors(up,springVec.normalize())
     }
     if(this.state){
-      this.state.x=1.-Math.exp(-car.travel/330)
-      this.state.y=smooth(.82,6.,braking)
+      systems.set(car,this.state)
+      this.state.mechanics.x=1.-Math.exp(-car.travel/330)
+      this.state.mechanics.y=smooth(.82,6.,braking)
+      this.state.weather.x=car.course.h(car.x,car.s)
     }
   }
 }

@@ -12,6 +12,17 @@ float occludedLight(vec3 world){
   if (any(lessThan(pt,vec3(.0)))||any(greaterThan(pt,vec3(1.))))return 1.;
   return texture(geologicalDepth,pt);
 }
+// A broad patch of ground reflects sunlight into the chassis. Sample the
+// static field away from the contact patch, never the moving car's shadow.
+// Offsets are in metres. A blockage affects one part of the patch at a time.
+float groundVisibility(vec3 world,vec3 n,float floorY){
+  vec3 p=vec3(world.x,floorY+.31,world.z);
+  p.xz+=n.xz*1.14;
+  return .25*(occludedLight(p+vec3(1.42,0.,.61))+
+              occludedLight(p-vec3(1.42,0.,.61))+
+              occludedLight(p+vec3(.81,0.,-1.76))+
+              occludedLight(p-vec3(.81,0.,-1.76)));
+}
 // Receiver-plane PCF. The rotation is a continuous function of atlas
 // coordinates, so a moving camera or an export tile never reseeds the disk.
 float filteredShade(vec3 world,vec2 slope){
