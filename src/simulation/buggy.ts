@@ -4,12 +4,13 @@ import { clamp, damp, GRAVITY, STEP, Course, smooth, line, separation } from './
 
 export const RADIUS=.54, AXLE=1.38, TRACK=1.065, RIDE=.842
 export const MASS=680
-const DROOP=.122, SQUASH=.215, HUB=RADIUS-RIDE
+const DROOP=.175, SQUASH=.275, HUB=RADIUS-RIDE
 const offset=new Vector3(),point=new Vector3(),spin=new Vector3(),lateral=new Vector3(),forward=new Vector3()
 export interface Drive { throttle:number; steer:number; brake:boolean; digital?:boolean; boost?:boolean }
 export class Corner {
   center = new Vector3()
   y=HUB; angle=0; rotation=0; slip=0; load=0; touching=true
+  flight=0; impact=0; stroke=0; lock=0
   constructor(readonly x:number, readonly z:number) {}
 }
 const COG={x:0,y:0,z:0},NO_ROT={x:0,y:0,z:0,w:1}
@@ -58,11 +59,25 @@ export class Buggy {
     this.yaw=this.steer=this.compression=this.shock=this.air=this.lastFlight=this.rolled=0
     this.takeoffX=x
     this.travel=this.longest=this.floatStart=this.jumpDistance=this.landing=0
-    for(const c of this.corners){c.load=GRAVITY;c.angle=c.rotation=c.slip=0;c.y=HUB;c.touching=true}
+    for(const c of this.corners){
+      c.load=GRAVITY;c.angle=c.rotation=c.slip=c.flight=c.impact=c.stroke=c.lock=0
+      c.y=HUB;c.touching=true
+    }
     this.sync(0)
   }
   hide(){this.active=false;this.body.setEnabled(false)}
   recharge(amount:number){this.boostCharge=clamp(this.boostCharge+amount)}
+  // Brake along the current direction of travel. An off-centre strike can
+  // also kick the tail sideways, but never injects vertical velocity.
+  pulseBrake(cut:number,sideways=0){
+    const {heading,vel}=this
+    this.body.applyImpulse({x:MASS*(sideways*Math.cos(heading)-vel.x*cut),y:0,
+      z:MASS*(sideways*Math.sin(heading)-vel.z*cut)},true)
+    for(const c of this.corners)if(c.touching)c.stroke=.9
+    // Hits resolve after world.step(). Make the impulse visible to the
+    // camera, recorder and next tyre solve without advancing wheel travel.
+    this.sync(0)
+  }
   sync(dt=STEP) {
     this.vel.copy(this.body.linvel()); this.pos.copy(this.body.translation());this.q.copy(this.body.rotation())
     this.up.set(0,1,0).applyQuaternion(this.q)
@@ -81,7 +96,7 @@ export class Buggy {
       c.y=HUB+clamp(error/Math.max(.4,this.up.y),-DROOP,SQUASH)
       c.center.addScaledVector(this.up,c.y-HUB)
       const wheelSpeed=(this.speed-this.yaw*c.x)*Math.cos(c.angle)+(this.drift-this.yaw*c.z)*Math.sin(c.angle)
-      c.rotation-=wheelSpeed*dt/RADIUS
+      c.rotation-=wheelSpeed*(1-c.lock)*dt/RADIUS
     }
   }
   step(drive:Drive, maxSpeed=16.7, motor=1) {
@@ -95,7 +110,7 @@ export class Buggy {
     // before full lock builds. Sustained turns retain the same maximum radius.
     const progressive=drive.digital ? .65+.35*smooth(.69,.997,Math.abs(this.steer)) : 1
     const angle=lock*this.steer*progressive
-    let contacts=0,load=0,maxPress=0
+    let contacts=0,load=0,maxPress=0,impact=0
     // Impulses at the four contact patches produce pitch, roll and airtime.
     // Low-speed damping follows the compressed spring, with a progressive stop.
     for(const c of this.corners) {
@@ -108,20 +123,35 @@ export class Buggy {
       const slopeX=(course.h(point.x+dy,-point.z)-course.h(point.x-dy,-point.z))/(2*dy)
       const slopeZ=(course.h(point.x,-point.z-dy)-course.h(point.x,-point.z+dy))/(2*dy)
       const rel=vy-slopeX*(vel.x+w.y*offset.z)-slopeZ*(vel.z-w.y*offset.x)
-      c.touching=delta>=-DROOP&&this.up.y>.18
+      c.touching=delta>=-DROOP*Math.max(.4,this.up.y)&&this.up.y>.18
+      // Measure the closing speed relative to the road, independently at
+      // each hub. A rear tyre can still be in flight as the nose loads up.
+      c.impact=c.touching&&c.flight>.18&&rel<-.35?-rel:0
+      c.flight=c.touching?0:c.flight+dt
+      c.stroke=Math.max(c.stroke-dt*1.85,smooth(.35,1.6,c.impact))
+      impact=Math.max(impact,c.impact)
       if(c.touching) {
-        const f=GRAVITY+delta*(delta<0?13.3:69)+Math.max(0,delta-.137)*260-rel*(rel<0?7.6:9.2)
-        c.load=clamp(f,0,49)*smooth(-DROOP,-.032,delta)
+        // A hard strike opens the compression valve. Spend the available
+        // travel against the bump stop, then check the return stroke.
+        const hard=smooth(0,.46,c.stroke)
+        const damping=rel<0?7.6-6*hard:9.2+22*hard
+        const f=GRAVITY+delta*(delta<0?13.3:69)+Math.max(0,delta-.137-.063*hard)*260-rel*damping
+        // The extended spring keeps a little preload until full droop.
+        const preload=.65*smooth(.01,.05,-delta)
+        c.load=clamp(f,preload,49)*smooth(-DROOP,-.032,delta)
         const j=c.load*massStep*.25
         body.applyImpulseAtPoint({x:-slopeX*j,y:j,z:-slopeZ*j},point,true)
         load+=c.load*.25
         maxPress=Math.max(maxPress,c.load)
         contacts++
       } else c.load=0
-      c.slip=Math.abs(drift-this.yaw*c.z-speed*c.angle)+(brake?v*.5:0)
+      // Regenerative drag slips the driven rear wheels first. Both the
+      // wheel animation and regolith jets follow the same loss of rotation.
+      c.lock=c.touching?(1-motor)*(c.z>0?.87:.31):0
+      c.slip=Math.abs(drift-this.yaw*c.z-speed*c.angle)+v*(brake?.5:c.lock)
     }
     this.ground=contacts
-    this.shock=Math.max(this.shock*Math.exp(-12*dt),clamp((maxPress-9)*.038))
+    this.shock=Math.max(this.shock*Math.exp(-12*dt),clamp((maxPress-9)*.038),clamp(impact*.35))
     this.compression=damp(this.compression,load/GRAVITY,16,dt)
     this.landing=0
     if(!contacts) {
@@ -193,12 +223,16 @@ export class Buggy {
       point.copy(this.pos);point.y-=.12
       body.applyImpulseAtPoint(impulse,point,true)
     }
-    // Attitude dampers check pitching at the lip without changing the flight path.
-    spin.set(-w.x*(contacts?2.4:3.3),
+    // Let the suspension unload into pitch at the lip. The free body then
+    // follows the ballistic slope with a lag, without applying any thrust.
+    spin.set(-w.x*(contacts?2.4:1.84),
              (this.yaw-turnRate)*grip*10*1.64 - w.y*(contacts?0:4.5),
-             -w.z*(contacts?1.8:2.2))
+             -w.z*(contacts?1.8:1.56))
     if(!contacts&&this.up.y>.48){
+      const slope=clamp(vel.y/Math.max(v,8),-.1,.1)*smooth(3,13,speed)
+      const release=this.air===dt?smooth(.4,1.8,vel.y)*.42/dt:0
       spin.x-=this.up.z*2.6; spin.z+=this.up.x*1.7
+      spin.addScaledVector(lateral,release+slope*3.5)
     }
     body.applyTorqueImpulse(spin.multiplyScalar(massStep),true)
   }
@@ -208,5 +242,13 @@ export class Buggy {
 export function pursue(car:Buggy,route:number,targetSpeed=16.7,offsetX=0):Drive{
   const d=clamp(5+car.speed*.65,5,18), x=line(car.s+d,route)+offsetX
   const desired=Math.atan2(x-car.x,d),err=Math.atan2(Math.sin(desired-car.heading),Math.cos(desired-car.heading))
-  return {throttle:car.speed<=targetSpeed+.35?1:0,steer:clamp(err*3.5-car.drift*.06,-1,1),brake:false}
+  // Give the Overdrive pilot room to brake before a tight bend. Sample
+  // curvature a second ahead, before a rise can take steering away.
+  let brake=false
+  if(targetSpeed>16.7&&car.speed>(car.boosting?20:16.7)){
+    const s=car.s+targetSpeed*1.1
+    const curve=Math.abs(line(s+10,route)-2*line(s,route)+line(s-10,route))/100
+    brake=curve*targetSpeed**2>15
+  }
+  return {throttle:car.speed<=targetSpeed+.35?1:0,steer:clamp(err*3.5-car.drift*.06,-1,1),brake}
 }
