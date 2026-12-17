@@ -14,6 +14,7 @@ const base = args[0] || 'http://127.0.0.1:5188/'
 const outDir = args[1] || '.cache/gauntlet/latest'
 const quickOnly = args.includes('--stills-only')
 const includeCockpitVideo = args.includes('--cockpit-video')
+const showcaseBoost = args.includes('--boost-showcase')
 
 const width = 1280
 const height = 720
@@ -122,7 +123,7 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
   for (let f = 0; f < totalFrames; f++) {
     // Fire periodically when rival is visible and in range or airborne
     const desc = await page.evaluate(
-      ({ n, r, allowShoot }) => {
+      ({ n, r, allowShoot, useBoost }) => {
         const d0 = window.describe(r)
         const wantFire =
           allowShoot &&
@@ -130,10 +131,16 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
           d0.active &&
           d0.s > 95 &&
           (d0.air > 0.12 || d0.warning > 0.1 || (d0.s > 720 && d0.s < 810))
+        const wantBoost =
+          useBoost &&
+          d0.ground > 0 &&
+          ((d0.s > 135 && d0.s < 210) || (d0.s > 670 && d0.s < 735))
+        if (wantBoost) window.dispatchEvent(new KeyboardEvent('keydown', { code: 'ShiftLeft' }))
+        else if (useBoost) window.dispatchEvent(new KeyboardEvent('keyup', { code: 'ShiftLeft' }))
         window.loop(n, r, wantFire)
         return window.describe(r)
       },
-      { n: step, r: route, allowShoot: shoot }
+      { n: step, r: route, allowShoot: shoot, useBoost: showcaseBoost }
     )
     lastDesc = desc
     recordedDrivingFrames++
@@ -203,11 +210,11 @@ async function recordClip(clipName, mode, { cockpit = false, startS = 0, duratio
 
 try {
   if (!quickOnly) {
-    // 1. Primary 18s Chase gameplay clip (Title -> Launch -> Approach -> Ridge Jump & Air Hit -> Touchdown)
-    await recordClip('gameplay', 'chase', { cockpit: false, startS: 0, durationSec: 17, shoot: true, route: 0 })
+    // 1. Primary 21s Chase gameplay clip (Title -> Launch -> Solar Canyon/Gantry -> Approach -> Ridge Jump & Air Hit -> Full 40m Touchdown!)
+    await recordClip('gameplay', 'chase', { cockpit: false, startS: 0, durationSec: 21, shoot: true, route: 0 })
 
-    // 2. Dish Crater action clip (Approaching collapsed DS-04 Dish -> Dish Jump -> Shadow Passage)
-    await recordClip('dish_crater', 'chase', { cockpit: false, startS: 650, durationSec: 11, shoot: true, route: 0 })
+    // 2. Dish Crater action clip (Approaching collapsed DS-04 Dish -> Dish Jump -> Full Touchdown & Shadow Passage)
+    await recordClip('dish_crater', 'chase', { cockpit: false, startS: 650, durationSec: 12, shoot: true, route: 0 })
   } else {
     await waitReady(`${base}?test&mode=chase`)
     await page.evaluate(() => window.loop(4, -1))
