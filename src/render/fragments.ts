@@ -30,7 +30,7 @@ export class Fragments {
   constructor(scene:T.Scene,kit:T.Group,private course:Course,
               private onBounce?:(p:T.Vector3,v:T.Vector3,size:number)=>void,atlas?:SunAtlas){
     const geo=(kit.getObjectByName('Rock7') as T.Mesh).geometry
-    const mat=new T.MeshStandardMaterial({color:0x726e6b,roughness:.97})
+    const mat=new T.MeshStandardMaterial({color:0x635f5c,roughness:1,flatShading:true})
     if(atlas)mat.onBeforeCompile=s=>{
       // The local directional pass already shadows the moving instances.
       // Keep a clod in the distant dish's umbra outside that camera too.
@@ -44,8 +44,8 @@ export class Fragments {
         #include <aomap_fragment>
         float key=occludedLight(clodPosition+vec3(0.,.083,0.));
         reflectedLight.directDiffuse*=key;
-        reflectedLight.directSpecular*=key;
-        reflectedLight.indirectSpecular*=.31;
+        reflectedLight.directSpecular*=key*.13;
+        reflectedLight.indirectSpecular*=.12;
       `)
     }
     const mesh=this.mesh=new T.InstancedMesh(geo,mat,count)
@@ -71,26 +71,29 @@ export class Fragments {
     b.p.copy(p);b.p.y+=size*.62
     // Flaky chips, angular splinters and stockier stones have different
     // silhouettes. Keep the same albedo when the live instance list compacts.
-    b.shape.set(.79+rand()*.74,.35+rand()*.68,.57+rand()*.58)
-    const shade=.24+rand()*.91
+    b.shape.set(.78+rand()*.79,.32+rand()*.73,.51+rand()*.69)
+    const shade=.29+rand()*.61
     b.shade.setRGB(shade,shade*.995,shade*.978)
     b.spin.set((rand()-.5)*32,(rand()-.5)*25,(rand()-.5)*41)
     b.rotation.set(rand()*6.28,rand()*6.28,rand()*6.28)
     this.dirty=true
     return b
   }
-  kick(p:T.Vector3,t:number,velocity:T.Vector3){
-    const b=this.spawn(p,t,.014+.046*this.rng()**2)
+  kick(p:T.Vector3,t:number,velocity:T.Vector3,shear=0){
+    const mass=this.rng()**2
+    const b=this.spawn(p,t,.019+(.038+.024*shear)*mass)
     b.v.copy(velocity)
+    b.v.y*=1-.31*mass
+    b.spin.multiplyScalar(1.28-.65*mass)
   }
   touchdown(p:T.Vector3,t:number,carry:T.Vector3,fan:T.Vector3,across:T.Vector3,power:number,force:number){
     const rand=this.rng,n=Math.floor(force*(1.8+rand()*2.7)+rand())
     for(let i=0;i<n;i++){
       const mass=rand()**2
-      const b=this.spawn(p,t,.015+(.019+.028*force)*mass)
-      b.p.addScaledVector(across,(rand()-.5)*.24).addScaledVector(fan,.08*rand())
-      b.shade.multiplyScalar(.44+.36*rand())
-      b.shape.y*=.63
+      const b=this.spawn(p,t,.019+(.021+.029*force)*mass)
+      b.p.addScaledVector(across,(rand()-.5)*.19).addScaledVector(fan,.14+.11*rand())
+      b.p.y=this.course.h(b.p.x,-b.p.z)+.024+b.size*.62
+      b.shape.y*=.79
       const reach=power*(.61+rand()*.54)*(1.-mass*.42)
       b.v.set(carry.x,0,carry.z).multiplyScalar(.17+.38*rand())
         .addScaledVector(fan,reach).addScaledVector(across,reach*(rand()-.5)*.46)
