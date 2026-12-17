@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#06080b">
+<meta name="description" content="Race across Hadley Rille or challenge a friend to a lunar rover duel in Dish Crater.">
+<title>DUSTLINE — Hadley Rille</title>
+<link rel="icon" type="image/svg+xml" href="/badge.svg">
+<style>
+  *{box-sizing:border-box}
+  html,body,#view{width:100%;height:100%;margin:0;overflow:hidden;background:#06080b;color:#f5f3ee}
+  #view{display:block}
+  #boot{position:fixed;inset:0;display:grid;justify-items:center;align-content:center;background:#06080b;z-index:20;transition:opacity .4s;font:12px/1.4 monospace;letter-spacing:.14em;text-transform:uppercase}
+  #boot img{width:clamp(210px,30vmin,380px)}#boot p{font-size:11px;color:#bbb;text-align:center;margin:20px}
+  #boot i{position:relative;overflow:hidden;width:clamp(210px,30vmin,380px);height:2px;background:#262831;margin-top:32px}
+  #boot i:before{content:"";position:absolute;inset:0;background:var(--orange,#ff642b);transform-origin:left;animation:load 6s cubic-bezier(.2,.5,.2,1) forwards}
+  #boot.done{opacity:0;pointer-events:none}#boot.done i:before{animation:none}
+  @keyframes load{from{transform:scaleX(.08)}to{transform:scaleX(.96)}}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body data-screen="loading">
+  <canvas id="view" aria-label="Lunar rover chase"></canvas>
+  <div id="boot" role="status">
+    <img src="/wordmark.svg" alt="DUSTLINE"><i></i><p id="boot-label">Loading terrain</p>
+    <button id="retry-load" hidden onclick="location.reload()">Try again</button>
+    <noscript>Enable JavaScript to drive.</noscript>
+  </div>
+  <svg aria-hidden="true" style="position:absolute;width:0;height:0">
+    <defs>
+      <symbol id="speaker" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="waves" d="M15.5 8.5c2 1.8 2 5.2 0 7M18.5 5.5c3.7 3.4 3.7 9.6 0 13"/></symbol>
+      <symbol id="silent" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3zm13 .4 5 5.2m0-5.2-5 5.2"/></symbol>
+      <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6"/></symbol>
+      <symbol id="shrink" viewBox="0 0 24 24"><path d="M10 4v6H4m10-6v6h6m-10 10v-6H4m10 6v-6h6"/></symbol>
+      <symbol id="visor" viewBox="0 0 24 24"><path d="M3 17C1 9 5 4 12 4s11 5 9 13l-2 2H5zM4 10l2 5h3l3-2 3 2h3l2-5z"/></symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></symbol>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M2 12h19m-7-7 7 7-7 7" stroke-width="2.1"/></symbol>
+      <symbol id="mouse" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 2v8H5M6.2 9l.7-3 2-2L11 3v6Z" fill="currentColor"/></symbol>
+    </defs>
+  </svg>
+  <main id="ui" hidden>
+    <div id="shade"></div>
+    <div class="site">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 42" aria-hidden="true" fill="var(--paint)">
+  <path d="M8 23a18 18 0 1 1 35-6L31 18l-8-9-4 10-11 4Zm3 6 9-3 3-9 6 8 14-4a18 18 0 0 1-32 8Z"/>
+  <path d="m0 30 25-9-3 4-22 5Zm27-9L52 15l-22 9z"/>
+</svg>
+      <span>Luna</span><b></b>Hadley Rille
+    </div>
+    <nav aria-label="Game options" id="toolbar">
+      <button id="lens" title="Cockpit camera (V)" aria-label="Cockpit camera" aria-pressed="false"><svg><use href="#visor"/></svg></button>
+      <button id="sound" title="Mute (M)" aria-label="Mute"><svg><use href="#speaker"/></svg></button>
+      <button id="fullscreen" title="Fullscreen (F)" aria-label="Fullscreen"><svg><use href="#expand"/></svg></button>
+      <button id="hold" title="Pause (P)" aria-label="Pause"><svg><use href="#pause"/></svg></button>
+    </nav>
+    <section id="title" class="panel">
+      <h1><img src="/wordmark.svg" alt="DUSTLINE"></h1>
+      <nav id="modes" aria-label="Select a drive">
+        <button data-mode="chase" aria-pressed="true">Chase</button>
+        <button data-mode="duel" aria-pressed="false">1 v 1 duel</button>
+        <button data-mode="quick" aria-pressed="false">Quick run</button>
+      </nav>
+      <p id="objective"></p>
+      <div class="buttons" id="launch">
+        <button class="action" id="start">Start chase <svg><use href="#arrow"/></svg></button>
+        <button id="private" hidden>Invite a friend</button>
+      </div>
+    </section>
+    <div id="paint" role="group" aria-label="Signal paint"><span>Paint</span></div>
+    <section id="lobby" class="panel" hidden>
+      <div class="eyebrow">Dish Crater &nbsp; / &nbsp; Private duel</div>
+      <h2 id="room-title">Join duel</h2>
+      <p id="room-hint" aria-live="polite"></p>
+      <input readonly id="invite" aria-label="Invite link" spellcheck="false" hidden>
+      <div class="buttons">
+        <button id="room-action" class="action">Ready</button>
+        <button id="back">Main menu</button>
+      </div>
+      <small id="network-scope"></small>
+    </section>
+    <section id="interrupt" class="panel" hidden aria-live="polite">
+      <div id="state-tag" class="eyebrow"></div>
+      <h2 id="state-title"></h2>
+      <p id="advice"></p>
+      <dl id="stats"></dl>
+      <div class="buttons" id="finish-actions">
+        <button class="action" id="again">Resume</button>
+        <button id="restart">Restart</button>
+        <button id="home">Main menu</button>
+      </div>
+      <div id="film-actions" class="buttons" hidden>
+        <button id="watch">Watch replay</button><button id="save">Save clip</button>
+        <a id="download" hidden>Download clip</a>
+        <button id="picture"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5h4l2-3h6l2 3h4a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="4.5"/></svg>Photo</button>
+      </div>
+      <small id="clip-status" role="status"></small>
+    </section>
+    <section id="replay" hidden>
+      <div id="replay-tag">Replay</div>
+      <div id="outcome" role="status" hidden></div>
+      <button id="skip">Skip <kbd>Esc</kbd></button>
+      <div id="roll"></div>
+      <section id="photo-controls" hidden aria-label="Photo mode">
+        <div id="orbit" aria-hidden="true"></div>
+        <header><div><b>Photo mode</b><span id="photo-help">Drag to orbit  /  Scroll to zoom</span></div>
+          <button id="photo-close">Back <kbd>Esc</kbd></button>
+        </header>
+        <div id="photo-desk">
+          <div class="photo-line">
+            <output id="frame-time" for="frame-select"></output>
+            <input type="range" min="0" max="360" step="1" value="180" aria-label="Replay frame" id="frame-select">
+            <span>00:06:00</span>
+          </div>
+          <div class="photo-tools">
+            <button id="compose" aria-pressed="false" title="Toggle focus on your rover">Wide</button>
+            <button id="wider" aria-label="Zoom out">−</button><button id="closer" aria-label="Zoom in">+</button>
+            <button id="compose-reset">Reset</button>
+            <small id="photo-note" role="status"></small>
+            <button id="save-photo">Save PNG <span aria-hidden="true">↓</span></button>
+          </div>
+        </div>
+      </section>
+    </section>
+    <div id="legend">
+      <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>Drive</span>
+      <span><kbd>Space</kbd>Brake</span>
+      <span><svg><use href="#mouse"/></svg>Aim &amp; fire</span>
+      <span><kbd>Q</kbd>Rear view</span>
+      <span><kbd>V</kbd><span id="lens-label">Cockpit</span></span>
+      <span><kbd>R</kbd><span id="r-label">Restart</span></span>
+    </div>
+    <canvas id="hud" hidden aria-hidden="true"></canvas>
+    <div id="touch" hidden>
+      <div><button data-key="KeyA" aria-label="Left">←</button><button data-key="KeyD" aria-label="Right">→</button></div>
+      <div id="touch-extra"><button data-key="KeyQ" aria-label="Rear view">Rear</button><button id="rescue" aria-label="Recover">↻</button></div>
+      <div><button data-key="KeyS" aria-label="Brake or reverse">Brake</button><button data-key="KeyW" aria-label="Drive">Drive</button></div>
+    </div>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

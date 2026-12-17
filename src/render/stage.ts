@@ -1,0 +1,432 @@
+import * as T from 'three'
+import { Film } from './film'
+import { Cockpit } from './cockpit'
+import { FrameBudget } from './budget'
+import { SUN, SunAtlas } from './sun'
+import { buildTerrain, type Landscape } from './terrain'
+import { Rig,hardware } from './models'
+import { SetDressing,softGlow } from './set'
+import { Effects } from './traces'
+import type { Encounter } from '../simulation/encounter'
+import { bearing,CUT,type Angle } from '../director'
+import { clamp, damp, mix, receivers,relics, smooth } from '../simulation/course'
+const arenaCover=receivers.concat(relics)
+const ahead=new T.Vector3(),side=new T.Vector3(),target=new T.Vector3()
+const from=new T.Vector3(),startQ=new T.Quaternion()
+export class Stage {
+  budget=new FrameBudget()
+  scene=new T.Scene()
+  camera=new T.PerspectiveCamera(48,16/9,.109,3400)
+  renderer:T.WebGLRenderer
+  ground
+  terrain
+  rear=false
+  seated=false
+  cockpit:Cockpit
+  portrait?:{theta:number,distance:number,slide:number,height:number,aim:number,fov:number}
+  loose=new T.Group()
+  myCell:T.Object3D
+  theirCell:T.Object3D
+  atlas:SunAtlas
+  set:SetDressing
+  car:Rig
+  enemy:Rig
+  effects:Effects
+  sun=new T.DirectionalLight(0xfff4e6,6.65)
+  flightSide=2.16;flightLift=-.84;flightTarget=-.58
+  heading=0; armHeight=0; camPitch=0; airPull=0; pan=0
+  private crossing=0
+  private pull=0
+  private sweep=0
+  private tuck=0
+  private impact=0;private bank=0;private trackSide=0;private alongside=0
+  private launch=0; private startFov=44
+  drive={value:1}
+  cell={value:100}
+  now=0
+  film:Film
+  constructor(canvas:HTMLCanvasElement,readonly maps:Landscape,hero:T.Group,kit:T.Group,interceptor:T.Group,deep:T.Group) {
+    const renderer=this.renderer=new T.WebGLRenderer({canvas,alpha:false,antialias:true,powerPreference:'high-performance'})
+    renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFShadowMap
+    renderer.toneMapping=T.ACESFilmicToneMapping;renderer.toneMappingExposure=1.04
+    renderer.setClearColor(0x020407)
+    this.resize()
+    this.atlas=new SunAtlas(renderer)
+    this.terrain=buildTerrain(this.scene,maps,this.atlas)
+    this.ground=this.terrain.uniforms
+    const sun=this.sun
+    sun.castShadow=true
+    const ortho=sun.shadow.camera
+    ortho.left=-24;ortho.right=24;ortho.top=9;ortho.bottom=-9
+    ortho.near=7;ortho.far=144;ortho.updateProjectionMatrix()
+    sun.shadow.mapSize.set(3072,1536)
+    sun.shadow.bias=-.000051;sun.shadow.normalBias=.019;sun.shadow.radius=1.2
+    this.scene.add(sun,sun.target,new T.HemisphereLight(0xb7d5ff,0xffebdd,.525))
+    this.light(0,0,0)
+    this.set=new SetDressing(this.scene,maps,kit,softGlow(),this.atlas,deep)
+    this.atlas.bake(renderer,this.scene)
+    this.terrain.lod(0,0)
+    this.set.step(0,0)
+    // Reflections come from the same terrain and sky as the visible route.
+    const gen=new T.PMREMGenerator(renderer)
+    this.scene.environment=gen.fromScene(this.scene,.0,.1,3000,{position:new T.Vector3(0,2.1,0),size:128}).texture
+    gen.dispose()
+    this.scene.environmentIntensity=.88
+    const paint=hardware(maps.powder,false,this.cell,undefined,undefined,this.atlas)
+    this.car=new Rig(hero,paint)
+    this.myCell=hero.getObjectByName('Cargo')!
+    const rival=hero.clone()
+    for(const part of ['Body','HelmetRig','AerialRig','GloveL','GloveR']){const node=rival.getObjectByName(part);if(node)rival.remove(node)}
+    rival.add(interceptor.getObjectByName('Body')!)
+    this.enemy=new Rig(rival,hardware(maps.powder,true,undefined,undefined,this.drive,this.atlas))
+    this.theirCell=rival.getObjectByName('Cargo')!
+    this.theirCell.position.y+=.07
+    const cargo=this.myCell.clone()
+    cargo.position.set(0,-1.345,-1.277)
+    this.loose.add(cargo);this.loose.visible=false;this.scene.add(this.loose)
+    this.scene.add(hero,rival)
+    this.cockpit=new Cockpit(hero,renderer)
+    for(const group of [hero,rival])group.traverse(o=>{o.userData.mobile=true})
+    this.effects=new Effects(this.scene,this.atlas,maps.course,maps.gravel,softGlow(),kit)
+    this.ground.pulse.value=this.effects.pulse
+    this.ground.burst.value=this.effects.burst
+    this.film=new Film(renderer,[...this.car.wheels,...this.enemy.wheels])
+    this.prepareEffects()
+  }
+  // Force the rival, additive pulses, and instanced debris through the actual
+  // material and shadow passes while the loading screen is up. This avoids
+  // first-use driver compilation during the initial encounter. No game ticks,
+  // particles or random sequence are consumed here.
+  private prepareEffects(){
+    const {renderer,effects,camera,enemy}=this
+    const previous=renderer.getRenderTarget()
+    const debris=effects.fragments.mesh
+    const start=new T.Vector3(0,1.5,-2),finish=new T.Vector3(3,1,-10)
+    camera.position.set(0,2.7,7)
+    camera.lookAt(0,1,-8)
+    enemy.root.position.copy(finish)
+    enemy.root.visible=true
+    debris.count=1;debris.visible=true
+    debris.setMatrixAt(0,new T.Matrix4().makeTranslation(0,1,-5))
+    for(const beam of effects.streaks)beam.plot(start,finish,.6)
+    effects.hot.visible=effects.cold.visible=effects.light.visible=true
+    if(this.film.enabled)renderer.setRenderTarget(this.film.target)
+    renderer.render(this.scene,camera)
+    this.cockpit.warm(renderer,this.scene,camera)
+    renderer.setRenderTarget(previous)
+    enemy.root.visible=false
+    effects.clear()
+  }
+  resize(){
+    const w=innerWidth,h=innerHeight
+    this.renderer.setPixelRatio(this.budget.scale*Math.min(devicePixelRatio,Math.sqrt(2073600/(w*h)),2))
+    this.renderer.setSize(w,h,false)
+    this.film?.resize()
+    this.camera.aspect=w/h;this.camera.updateProjectionMatrix()
+  }
+  adjust(dt:number){
+    if(!this.budget.observe(dt))return
+    this.film.contact.value=0
+    if(this.budget.scale<.8){
+      this.film.target.samples=0
+      this.sun.shadow.mapSize.set(1536,768)
+      this.sun.shadow.map?.dispose()
+      this.sun.shadow.map=null
+    }
+    this.resize()
+  }
+  light(x:number,y:number,z:number) {
+    // Lock the shadow frustum to the sun's texel lattice.
+    const basis=side.crossVectors(SUN,new T.Vector3(0,1,0)).normalize()
+    const vertical=ahead.crossVectors(basis,SUN)
+    const center=this.sun.target.position.set(x+7*Math.sin(this.heading),y,z-7*Math.cos(this.heading))
+    const dx=center.dot(basis),dy=center.dot(vertical)
+    center.addScaledVector(basis,Math.round(dx*64)/64-dx)
+    center.addScaledVector(vertical,Math.round(dy*85.333)/85.333-dy)
+    this.sun.position.copy(center).addScaledVector(SUN,76)
+  }
+  reset(game:Encounter) {
+    this.now=this.heading=this.camPitch=this.airPull=this.pan=this.impact=this.bank=this.launch=0
+    this.portrait=undefined
+    this.trackSide=this.alongside=this.crossing=this.pull=this.sweep=this.tuck=0
+    this.rear=false
+    this.heading=game.player.heading
+    this.armHeight=game.player.pos.y
+    this.car.reset();this.set.reset();this.effects.clear();this.film.reset();this.cockpit.reset()
+  }
+  // Light the parked rover in the same terrain and settle its actual
+  // suspension. This shot is also used behind the private invite screen.
+  showcase(g:Encounter,x:number,s:number,yaw:number,relative:number,range:number,slide:number,h:number,aim:number,fov:number,rivalX=0,rivalS=0){
+    this.portrait={theta:yaw,distance:range,slide,height:h,aim,fov}
+    g.player.reset(x,s,0,yaw+relative)
+    if(rivalS)g.rival.reset(rivalX,rivalS,0,yaw-2.91)
+    else g.rival.hide()
+    const stay={throttle:0,steer:0,brake:true}
+    for(let i=0;i<86;i++){
+      g.player.step(stay)
+      if(g.rival.active)g.rival.step(stay)
+      g.world.step()
+      g.player.sync()
+      if(g.rival.active)g.rival.sync()
+    }
+    this.car.reset();this.enemy.reset();this.film.reset();this.now=0
+  }
+  launchFromTitle(){
+    from.copy(this.camera.position)
+    startQ.copy(this.camera.quaternion)
+    this.startFov=this.camera.fov
+    this.launch=this.film.reduced?0:1
+  }
+  bump(amount:number){
+    if(!this.film.reduced)this.impact=Math.max(this.impact,amount)
+  }
+  private frontShot=false
+  private lensAim=new T.Vector3()
+  private replayCamera(g:Encounter,angle:Angle,dt:number){
+    const {progress:u,heading,offset:centre,still}=angle
+    const focus=still?.follow?0:angle.focus
+    const sign=Math.sign(centre)||1
+    const cam=this.camera,p=g.player,r=g.rival
+    const front=!still&&u>CUT
+    const cut=!!still||u===0||front!==this.frontShot
+    this.frontShot=front
+    if(cut)this.film.reset()
+    const theta=heading-bearing(front?angle.forward:centre,still?.5:u,front)+(still?.yaw??0)
+    // Hold the lens on both rovers while the pulse travels, then cut to a
+    // low, forward tracking position for the last arc and wheel contact.
+    const separation=p.pos.distanceTo(r.pos)
+    const dx=r.x-p.x,dz=r.pos.z-p.pos.z
+    const across=Math.abs(dx*Math.cos(theta)+dz*Math.sin(theta))
+    const ahead=dx*Math.sin(theta)-dz*Math.cos(theta)
+    const show=r.active?focus*(1-smooth(52,91,separation)):0
+    const weight=front?.26*show*(1-smooth(4,11,separation)):
+      show*clamp(.475-.137*ahead/(7+across),.199,.701)
+    target.copy(p.pos).lerp(r.pos,weight)
+    target.y=mix(p.pos.y,r.pos.y,weight)+(front?.49:.62)
+    if(!cut)this.lensAim.lerp(target,1-Math.exp(-16*dt))
+    else this.lensAim.copy(target)
+    const spread=front?weight*separation:show*(across*.506+Math.abs(ahead)*.265)
+    const distance=still?(still.follow?8.49:10.01+spread*1.28):
+      front?mix(10.21,8.29,smooth(CUT,1,u))+1.34*spread:10.46+spread*1.28-.98*u
+    const aim=this.lensAim
+    cam.position.set(aim.x-Math.sin(theta)*distance,0,aim.z+Math.cos(theta)*distance)
+    const ground=this.maps.course.h(cam.position.x,-cam.position.z)
+    const lift=still?.57+distance*still.lift+.17*spread:front?.06+.37*Math.sin(5*u):1.38+.86*Math.cos(6.25*u)+.172*spread
+    cam.position.y=Math.max(ground+.59,aim.y+lift)
+    // Line of sight over a rise, including the high lip of a jump.
+    for(let i=1;i<=13;i++){
+      const f=i/13
+      const x=mix(p.x,cam.position.x,f),s=mix(p.s,-cam.position.z,f)
+      const top=this.maps.course.h(x,s)+.53
+      cam.position.y=Math.max(cam.position.y,p.pos.y+.33+(top-p.pos.y-.33)/f)
+    }
+    const bx=cam.position.x-p.x,bz=cam.position.z+p.s
+    for(const group of [this.maps.course.boulders,relics,g.arena?receivers:[]]){
+      for(const o of group){
+        const x=o.x-p.x,z=p.s-o.s
+        if(Math.abs(x)>distance+spread+5||Math.abs(z)>distance+spread+5)continue
+        const f=clamp((x*bx+z*bz)/(bx*bx+bz*bz),.16,1)
+        const d=(x-bx*f)**2+(z-bz*f)**2
+        if(d>=(o.r+.81)**2)continue
+        const cover=('height' in o?o.height:o.r*o.sizeY)*Math.sqrt(1-d/(o.r+.81)**2)
+        const top=this.maps.course.h(o.x,o.s)+cover+.64
+        cam.position.y=Math.max(cam.position.y,p.pos.y+.49+(top-p.pos.y-.49)/f)
+      }
+    }
+    cam.fov=(front?31.6:33.4+Math.min(8,spread*1.1))+smooth(1.47,.7,cam.aspect)*22
+    if(still)cam.fov=clamp(cam.fov*still.zoom,16,82)
+    cam.lookAt(aim)
+    if(!still&&!this.film.reduced)cam.rotateZ((front?-.007:.012)*sign)
+  }
+  photograph(game:Encounter){
+    return this.cockpit.photograph(this.renderer,this.scene,()=>
+      this.film.photograph(this.scene,this.camera,game,this.now))
+  }
+  frame(game:Encounter,dt:number,hero=false,replay?:Angle,seat=false){
+    this.seated=seat&&!hero&&!replay&&!this.rear
+    if(this.cockpit.select(this.seated,!!replay?.still))this.film.reset()
+    const car=game.player,r=game.rival
+    const a=game.arena
+    this.myCell.visible=!a||a.carrier===0
+    this.theirCell.visible=a?.carrier===1
+    this.loose.visible=!!a&&a.carrier===-1&&!a.respawning
+    if(this.loose.visible&&a){
+      this.loose.position.copy(a.cell)
+      this.loose.rotation.y=game.elapsed*.52
+      this.loose.rotation.z=.67*Math.sin(5*a.dropAge)*Math.min(1,a.motion.length()*.46)
+    }
+    this.terrain.lod(car.x,car.s)
+    this.enemy.pose(r)
+    if(r.active)this.ground.hubB.value.copy(r.pos)
+    else this.ground.hubB.value.set(0,200,0)
+    this.effects.update(game,dt,this.renderer.domElement.height)
+    this.now+=dt
+    this.set.step(car.s,this.now,game,dt)
+    this.cell.value=game.energy
+    this.drive.value=game.stun>0?.021+.32*Math.pow(.5+.5*Math.cos(game.elapsed*16),5):1
+    this.car.pose(car)
+    // A scrub can jump backwards or span seconds in one event. Pose
+    // the driver from this moment independently of the prior frame.
+    if(replay?.still){
+      this.car.reset()
+      this.car.fittings(game,1,game.elapsed,false)
+    }else this.car.fittings(game,dt,this.now,hero)
+    this.ground.hubA.value.copy(car.pos)
+    this.ground.vehicle.value.set(0,0,Math.sin(car.heading),Math.cos(car.heading))
+    this.ground.other.value.set(Math.sin(r.heading),Math.cos(r.heading))
+    this.light(car.x,car.pos.y,-car.s)
+    const cam=this.camera
+    if(replay){
+      if(replay.still)this.cockpit.inspect(game,this.renderer,this.scene)
+      this.replayCamera(game,replay,dt)
+    }else if(hero){
+      const phase=this.film.reduced?0:.29*this.now
+      const orbit=Math.sin(phase)*.136
+      const narrow=smooth(1.56,.71,cam.aspect)
+      const aspectShift=1+.21*narrow+.052*smooth(1.89,1.51,cam.aspect)
+      if(this.portrait){
+        const v=this.portrait
+        const yaw=v.theta+.014*Math.sin(phase)
+        ahead.set(Math.sin(yaw),0,-Math.cos(yaw));side.set(Math.cos(yaw),0,Math.sin(yaw))
+        const range=v.distance*(1+.22*narrow)
+        cam.position.copy(car.pos).addScaledVector(ahead,-range).addScaledVector(side,-v.slide*(1-narrow))
+        cam.position.y+=v.height+.042*Math.cos(.73*phase)
+        cam.position.y=Math.max(cam.position.y,this.maps.course.h(cam.position.x,-cam.position.z)+.48)
+        target.copy(cam.position).addScaledVector(ahead,range)
+        target.y=car.pos.y+v.aim+1.14*narrow
+        cam.lookAt(target)
+        cam.fov=v.fov+narrow*24+3.15*smooth(1.95,1.49,cam.aspect)
+      }else{
+      cam.position.set((2.79+orbit-.43*narrow)*aspectShift,1.398+.042*Math.cos(phase*.71),5.66*aspectShift-orbit*.78)
+      cam.lookAt(-1.5*(1-narrow),1.393+.86*narrow,.79*(1-narrow))
+      cam.fov=43.1+narrow*24+2.81*smooth(1.95,1.49,cam.aspect)
+      }
+      this.launch=0
+      this.heading=0;this.camPitch=0;this.armHeight=car.pos.y
+    }else{
+      const vel=Math.hypot(car.vel.x,car.vel.z)
+      const dir=car.speed>1?Math.atan2(car.vel.x,-car.vel.z):car.heading
+      const angle=car.heading+clamp(Math.sin(dir-car.heading),-.42,.42)*.41
+      this.heading+=Math.atan2(Math.sin(angle-this.heading),Math.cos(angle-this.heading))*(1-Math.exp(-(a?8:5)*dt))
+      ahead.set(Math.sin(this.heading),0,-Math.cos(this.heading))
+      side.set(Math.cos(this.heading),0,Math.sin(this.heading))
+      if(this.rear){ahead.negate();side.negate()}
+      const speed=smooth(1,18,vel)
+      const elevation=smooth(.14,2,car.pos.y-this.maps.course.h(car.x,car.s)-.842)
+      this.airPull=damp(this.airPull,elevation,elevation>this.airPull?4:2.7,dt)
+      const lateral=(r.x-car.x)*side.x+(car.s-r.s)*side.z
+      const lead=(r.x-car.x)*ahead.x+(car.s-r.s)*ahead.z
+      const follow=r.active&&!game.hidden&&!a&&!this.rear
+      const joint=follow?smooth(-6,2,lead)*(1-smooth(7,21,lead))*smooth(5,8,Math.abs(lateral))*(1-smooth(15,26,Math.abs(lateral))):0
+      this.alongside=damp(this.alongside,joint,3.7,dt)
+      this.trackSide=damp(this.trackSide,follow?clamp(lateral*.15,-1,1):0,3,dt)
+      // Let the higher line cross the frame. If the interceptor was slowed
+      // just before the lip it can be behind the normal camera at the apex.
+      const overpass=r.active&&!a&&!this.rear&&game.sector===2?
+        smooth(1061,1101,r.s)*smooth(1048,1090,car.s)*(1-smooth(1150,1193,r.s))*
+        (1-smooth(1147,1190,car.s))*(1-smooth(19,30,Math.abs(lead))):0
+      this.crossing=damp(this.crossing,overpass,6.7,dt)
+      const high=clamp(r.pos.y-car.pos.y,0,5.8)
+      // If it falls behind, arc left so its silhouette clears the player
+      // before the boom returns to its usual distance.
+      const arc=!a&&!this.rear&&r.active&&game.sector===2?
+        smooth(1075,1121,car.s)*(1-smooth(1161,1190,car.s))*smooth(.4,-9,lead)*(1-smooth(22,34,-lead)):0
+      this.sweep=damp(this.sweep,arc,5.6,dt)
+      this.pull=damp(this.pull,overpass*(1.25+clamp(1.8-lead,0,17)+high*.37),6,dt)
+      const distance=7.23+speed*.82+this.airPull*1.77+(a?1.07:0)+this.alongside*1.92+this.pull
+      const h=this.maps.course.h(car.x+ahead.x*12,car.s-ahead.z*12)-this.maps.course.h(car.x,car.s)
+      this.camPitch=damp(this.camPitch,clamp(h/12,-.12,.09),2.5,dt)
+      this.armHeight=dt?damp(this.armHeight,car.pos.y,7,dt):car.pos.y
+      this.armHeight=clamp(this.armHeight,car.pos.y-.38,car.pos.y+.33)
+      cam.position.copy(car.pos).addScaledVector(ahead,-distance)
+      cam.position.y=this.armHeight+(a?3.12:2.145)+speed*.22-this.camPitch*3+this.flightLift*this.airPull
+      cam.position.y+=this.crossing*(.49+.116*high)-this.sweep*.33
+      cam.position.y=Math.max(cam.position.y,this.maps.course.h(cam.position.x,-cam.position.z)+.74)
+      target.copy(car.pos).addScaledVector(ahead,7.1)
+      target.y=this.armHeight+(a?-.33:.039)+this.camPitch*6+this.airPull*this.flightTarget
+      target.y+=this.crossing*(.35+high*.442)
+      const rivalInView=r.active&&!game.hidden?smooth(-2,8,lead)*(1-smooth(16,34,Math.abs(lateral))):0
+      this.pan=damp(this.pan,rivalInView*clamp(lateral*.13,-1.55,1.55),3.6,dt)
+      target.addScaledVector(side,clamp(-car.drift*.15,-.68,.68)+this.pan)
+      cam.position.addScaledVector(side,-.25*this.pan+this.trackSide*(this.airPull*this.flightSide+this.alongside*1.26))
+      cam.position.addScaledVector(side,-8.17*this.sweep)
+      target.addScaledVector(side,3.11*this.sweep)
+      // Lift the boom if the line from the roof to the camera grazes the berm.
+      for(let i=1;i<=8;i++){
+        const q=i/8
+        const required=this.maps.course.h(car.x+(cam.position.x-car.x)*q,car.s-(cam.position.z+car.s)*q)+.59
+        cam.position.y=Math.max(cam.position.y,car.pos.y+.63+(required-car.pos.y-.63)/q)
+      }
+      this.impact*=Math.exp(-6.85*dt)
+      cam.position.y+=this.impact*.155*Math.sin(46*this.now)
+      this.bank=damp(this.bank,clamp(car.yaw*.037,-.034,.034),4.3,dt)
+      // Keep the camera clear of boulders when recovering off the survey line.
+      const bx=cam.position.x-car.x,bz=cam.position.z+car.s
+      for(const rock of this.maps.course.boulders){
+        const ax=rock.x-car.x,az=car.s-rock.s
+        if(Math.abs(ax)>16||Math.abs(az)>16)continue
+        const f=clamp((ax*bx+az*bz)/(bx*bx+bz*bz),.25,1)
+        const d2=(ax-bx*f)**2+(az-bz*f)**2
+        const radius=rock.r*1.09+.4
+        if(d2>=radius*radius)continue
+        const reach=this.maps.course.h(rock.x,rock.s)+Math.sqrt(radius*radius-d2)*rock.sizeY+.23
+        const lift=car.pos.y+.76+(reach-car.pos.y-.76)/f
+        cam.position.y=Math.max(cam.position.y,Math.min(car.pos.y+7.2,lift))
+      }
+      // Solve one boom length against all the obstacles from the same
+      // origin. Several overlapping pieces of a wreck must not shorten
+      // the boom multiple times or push the rover off the bottom edge.
+      let squeeze=0
+      if(Math.abs(car.s-758)<120){
+        const span=bx*bx+bz*bz
+        for(const o of (a?arenaCover:relics)){
+          const fraction=clamp(((o.x-car.x)*bx-(o.s-car.s)*bz)/span)
+          const gap=(car.x+bx*fraction-o.x)**2+(car.s-bz*fraction-o.s)**2
+          const radius=o.r+1.61
+          if(gap>radius*radius||this.maps.course.h(o.x,o.s)+o.height<cam.position.y-1)continue
+          const first=fraction-Math.sqrt(Math.max(0,radius*radius-gap)/span)
+          squeeze=Math.max(squeeze,(1-smooth(.34,1.08,first))*(1-smooth(o.r+.5,radius,Math.sqrt(gap))))
+        }
+      }
+      this.tuck=damp(this.tuck,squeeze,squeeze>this.tuck?15:6,dt)
+      if(this.tuck>.001){
+        cam.position.x=car.x+bx*(1-.322*this.tuck)
+        cam.position.z=-car.s+bz*(1-.322*this.tuck)
+        cam.position.y+=.43*this.tuck
+        target.lerp(side.set(car.x,car.pos.y+.55,-car.s).addScaledVector(ahead,2.3),this.tuck)
+      }
+      const arrival=smooth(.18,2.63,game.outro)
+      if(arrival>0&&!this.film.reduced){
+        const arc=.746*arrival
+        const radius=7.35+smooth(1.63,.91,cam.aspect)*1.85
+        const x=car.pos.x+Math.sin(arc)*radius
+        const z=car.pos.z+Math.cos(arc)*radius
+        cam.position.lerp(side.set(x,Math.max(car.pos.y+1.31,this.maps.course.h(x,-z)+.92),z),arrival)
+        target.lerp(ahead.set(car.pos.x-.953,car.pos.y+.673,car.pos.z+1.51),arrival)
+      }
+      cam.lookAt(target)
+      if(!this.film.reduced){
+        cam.rotateZ(this.bank+this.impact*.014*Math.sin(61*this.now))
+        cam.rotateX(this.impact*.013*Math.sin(29*this.now)+speed*car.ground*.00018*Math.sin(38*this.now))
+      }
+      cam.fov=(a?54:48)+this.tuck*6.5+this.alongside*4.8-arrival*6+speed*3.25+this.airPull*2.89+this.crossing*4.31+smooth(1.28,.59,cam.aspect)*20
+      if(this.launch>0){
+        this.launch=Math.max(0,this.launch-dt/1.22)
+        const weight=smooth(0,1,this.launch)
+        cam.position.lerp(from,weight)
+        cam.position.y+=Math.sin(weight*Math.PI)*.14
+        cam.quaternion.slerp(startQ,weight)
+        cam.fov+=(this.startFov-cam.fov)*weight
+      }
+    }
+    if(this.seated){
+      this.launch=0
+      this.cockpit.frame(game,dt,cam,this.renderer,this.scene,this.film.reduced,this.budget.scale)
+      this.heading=car.heading
+    }
+    const guarded=!this.seated&&!hero&&!replay&&Math.abs(car.s-758)<114
+    this.set.boom.value.set(car.x,car.pos.y+.62,-car.s,guarded?1:0)
+    cam.updateProjectionMatrix()
+    this.film.render(this.scene,cam,game,dt,hero,this.now)
+  }
+}

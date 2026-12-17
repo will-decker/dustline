@@ -1,0 +1,225 @@
+import * as T from 'three'
+import { ARENA_COOLDOWN } from '../simulation/arena'
+import { RIDE } from '../simulation/buggy'
+import { clamp, damp, smooth } from '../simulation/course'
+import type { Encounter } from '../simulation/encounter'
+import { accent } from '../palette'
+
+const local=new T.Vector3(),angles=new T.Euler(0,0,0,'YXZ')
+const panelAngle=.58
+const cyan='#92ecff',white='#e8fcff',warning='#ff7547'
+function glass(w:number,h:number,map:T.Texture,brightness:number){
+  const mat=new T.MeshBasicMaterial({map})
+  mat.color.setScalar(brightness)
+  return new T.Mesh(new T.PlaneGeometry(w,h),mat)
+}
+
+// The driver looks through the actual roll cage, above a panel built into
+// Meridian.blend. Just the display and the two reflective surfaces are live.
+export class Cockpit {
+  private surface=document.createElement('canvas')
+  private ctx=this.surface.getContext('2d')!
+  private lcd=new T.CanvasTexture(this.surface)
+  private display=glass(.397,.127,this.lcd,1.66)
+  private rear=new T.PerspectiveCamera(42,3.54,.21,2700)
+  private reflection=new T.WebGLRenderTarget(496,140,{type:T.HalfFloatType})
+  private mirrors=[-1,1].map(s=>{
+    const m=glass(.152,.073,this.reflection.texture,.69)
+    const uv=m.geometry.attributes.uv
+    for(let i=0;i<4;i++){
+      // Both panes share a wide rear view. Crop to the corresponding half
+      // and reverse horizontally so the rival stays on the correct side.
+      uv.setXY(i,(s<0?.973:.516)-uv.getX(i)*.489,.08+uv.getY(i)*.84)
+    }
+    m.position.set(s*.72,1.49-RIDE,-.7748)
+    return m
+  })
+  private helmet:T.Mesh
+  private finish:T.Material|T.Material[]
+  private hidden=new T.MeshBasicMaterial({colorWrite:false,depthWrite:false})
+  private lastMirror=-1
+  private lastDial=-1
+  private lean=0
+  private tilt=0
+  private swing=0
+  private glance=0
+  private glanceTarget=0
+  private roll=0
+  private active=false
+  private still=false
+  constructor(hero:T.Group,renderer:T.WebGLRenderer){
+    if(!renderer.extensions.has('EXT_color_buffer_float'))this.reflection.texture.type=T.UnsignedByteType
+    this.surface.width=556;this.surface.height=178
+    this.lcd.colorSpace=T.SRGBColorSpace
+    this.display.position.set(0,1.397-RIDE+.0197*Math.sin(panelAngle),-.697+.0197*Math.cos(panelAngle))
+    this.display.rotation.x=-panelAngle
+    this.helmet=hero.getObjectByName('HelmetRig') as T.Mesh
+    this.finish=this.helmet.material
+    this.display.visible=false
+    for(const m of this.mirrors)m.visible=false
+    hero.add(this.display,...this.mirrors)
+  }
+  warm(renderer:T.WebGLRenderer,scene:T.Scene,camera:T.PerspectiveCamera){
+    this.select(true)
+    const target=renderer.getRenderTarget()
+    renderer.setRenderTarget(this.reflection)
+    renderer.clear()
+    renderer.setRenderTarget(target)
+    renderer.render(scene,camera)
+    this.select(false)
+  }
+  reset(){this.lastMirror=this.lastDial=-1;this.lean=this.tilt=this.swing=this.roll=this.glance=this.glanceTarget=0}
+  select(active:boolean,still=false){
+    if(active===this.active&&still===this.still)return false
+    this.active=active;this.still=still
+    // Retain the pilot's shadow even while the eye is inside the helmet.
+    this.helmet.material=active?this.hidden:this.finish
+    this.display.visible=active||still
+    for(const m of this.mirrors)m.visible=active||still
+    this.reset()
+    return true
+  }
+  private draw(g:Encounter,pitch:number,roll:number){
+    const p=g.player,a=g.arena,c=this.ctx
+    const speed=Math.round(Math.hypot(p.vel.x,p.vel.z)*3.6)
+    const label=(value:string,x:number,y:number,size:number,tint=cyan,large=false)=>{
+      c.fillStyle=tint;c.textAlign='center';c.textBaseline='middle'
+      c.font=large?'700 '+size+'px "Barlow Condensed"':'500 '+size+'px "IBM Plex Mono"'
+      c.fillText(value,x,y)
+    }
+    const line=(x1:number,y1:number,x2:number,y2:number,width:number,color:string)=>{
+      c.beginPath();c.moveTo(x1,y1);c.lineTo(x2,y2)
+      c.lineWidth=width;c.strokeStyle=color;c.stroke()
+    }
+    const shade=c.createLinearGradient(0,0,48,178)
+    shade.addColorStop(0,'#020912');shade.addColorStop(1,'#0f2229')
+    c.fillStyle=shade;c.fillRect(0,0,556,178)
+    for(const x of [172,377])line(x,24,x,152,2,'#285967')
+    label((p.speed<-.37?'−':'')+String(speed).padStart(2,'0'),85,69,118,white,true)
+    label('KM/H',85,141,24)
+    // The horizon is tied to chassis attitude. The four corner blocks go
+    // dark as each tyre loses contact with the ground.
+    c.save()
+    c.beginPath();c.arc(274,89,70,0,2*Math.PI);c.clip()
+    c.translate(274,89);c.rotate(-roll);c.translate(0,clamp(pitch*202,-55,55))
+    c.fillStyle='#13303b';c.fillRect(-94,-155,188,155)
+    line(-87,0,-21,0,4,cyan);line(21,0,87,0,4,cyan)
+    for(let j=-3;j<=3;j++){
+      if(!j)continue
+      const w=j%2?12:24
+      line(-w,j*15,w,j*15,2,'#659ca9')
+    }
+    c.restore()
+    for(const i of [-1,1]){
+      line(274+i*47,89,274+i*19,89,6,accent)
+      line(274+i*19,89,274,100,6,accent)
+    }
+    for(const [i,tire] of p.corners.entries()){
+      c.fillStyle=tire.touching?cyan:'#1b3842'
+      c.fillRect(i%2?346:191,i<2?21:132,12,25)
+    }
+    const low=g.energy<=20||!!a?.drag[0]
+    const value=a?(a.carrier===0?'IN':a.carrier===1?'OUT':'—'):g.energy+'%'
+    label(a?'GATE '+(a.gateIndex?'B':'A'):'CELL',466,34,24)
+    label(value,466,88,69,low?warning:white,true)
+    const fraction=a?clamp(1-g.cooldown/ARENA_COOLDOWN):g.energy/100
+    for(let i=0;i<10;i++){
+      c.fillStyle=fraction*10>i+.13?(low?warning:accent):'#25424a'
+      c.fillRect(397+i*14,135,10,14)
+    }
+    c.fillStyle='#03091130'
+    for(let j=0;j<178;j+=4)c.fillRect(0,j,556,1)
+    this.lcd.needsUpdate=true
+  }
+  private reflect(g:Encounter,renderer:T.WebGLRenderer,scene:T.Scene){
+    const p=g.player,cam=this.rear
+    cam.position.copy(p.pos).add(local.set(0,1.009,.61).applyQuaternion(p.q))
+    cam.rotation.set(-.106-angles.x*.54,Math.PI-p.heading,-angles.z*.57,'YXZ')
+    const target=renderer.getRenderTarget(),auto=renderer.shadowMap.autoUpdate
+    // Reuse the last sun map. Mirrors share a single colour pass, at most
+    // 24 per second, with no extra post-processing or new shadow draws.
+    for(const m of this.mirrors)m.visible=false
+    renderer.shadowMap.autoUpdate=false
+    renderer.setRenderTarget(this.reflection)
+    renderer.render(scene,cam)
+    renderer.setRenderTarget(target)
+    renderer.shadowMap.autoUpdate=auto
+    for(const m of this.mirrors)m.visible=true
+  }
+  inspect(g:Encounter,renderer:T.WebGLRenderer,scene:T.Scene){
+    if(g.elapsed===this.lastDial)return
+    angles.setFromQuaternion(g.player.q,'YXZ')
+    this.draw(g,angles.x,angles.z)
+    this.reflect(g,renderer,scene)
+    this.lastDial=g.elapsed
+  }
+  // Capture the local ridge, the dashboard and the other rover in the
+  // gold visor. Only a requested photograph pays for these six views.
+  photograph(renderer:T.WebGLRenderer,scene:T.Scene,shoot:()=>HTMLCanvasElement){
+    const source=this.finish
+    if(!(source instanceof T.MeshStandardMaterial)||!renderer.extensions.has('EXT_color_buffer_float'))return shoot()
+    const eye=this.helmet.localToWorld(new T.Vector3(0,.138,-.14))
+    const auto=renderer.shadowMap.autoUpdate
+    const gen=new T.PMREMGenerator(renderer)
+    const coating=source.clone()
+    let probe:T.WebGLRenderTarget|undefined
+    try{
+      this.helmet.visible=false
+      renderer.shadowMap.autoUpdate=false
+      probe=gen.fromScene(scene,0,.065,3200,{size:256,position:eye})
+      this.helmet.visible=true
+      coating.onBeforeCompile=source.onBeforeCompile
+      coating.customProgramCacheKey=source.customProgramCacheKey
+      coating.envMap=probe.texture;coating.envMapIntensity=1
+      this.helmet.material=coating
+      return shoot()
+    }finally{
+      this.helmet.visible=true
+      this.helmet.material=source
+      renderer.shadowMap.autoUpdate=auto
+      coating.dispose();probe?.dispose();gen.dispose()
+    }
+  }
+  frame(g:Encounter,dt:number,cam:T.PerspectiveCamera,renderer:T.WebGLRenderer,scene:T.Scene,reduced:boolean,scale:number){
+    const p=g.player,t=g.elapsed+g.outro
+    angles.setFromQuaternion(p.q,'YXZ')
+    const first=this.lastDial<0
+    const speed=clamp(Math.abs(p.speed)/17)
+    const neck=reduced?0:1
+    const pitch=angles.x,bank=angles.z
+    this.tilt=first?pitch:damp(this.tilt,pitch,10,dt)
+    this.roll=first?bank:damp(this.roll,bank,8,dt)
+    this.swing=damp(this.swing,clamp(.092*p.steer+.013*p.drift,-.131,.131)*neck,5.1,dt)
+    this.lean=damp(this.lean,clamp(p.drift*.004+p.yaw*.021,-.03,.03)*neck,5.4,dt)
+    // Look around the forward roll hoop when the other pilot pulls alongside.
+    // Shift across the seat as the view turns, keeping the instruments in reach.
+    // Filter the movement twice so a moment of cover never jerks the camera.
+    const other=g.rival
+    let look=0
+    if(!reduced&&other.active&&!g.hidden){
+      const dx=other.x-p.x,ds=other.s-p.s
+      const distance=Math.hypot(dx,ds)
+      const side=dx*Math.cos(p.heading)-ds*Math.sin(p.heading)
+      const ahead=dx*Math.sin(p.heading)+ds*Math.cos(p.heading)
+      const a=Math.atan2(side,ahead),arc=Math.abs(a)
+      look=Math.sign(a)*smooth(.23,.54,arc)*smooth(1.77,1.14,arc)*smooth(3.9,8.7,distance)*smooth(59,25,distance)
+    }
+    this.glanceTarget=damp(this.glanceTarget,look,8.2,dt)
+    this.glance=damp(this.glance,this.glanceTarget,6.9,dt)
+    const offset=this.glance*neck,reach=Math.abs(offset)
+    const bump=neck*(.014*p.shock+.003*Math.sin(t*2.14)+p.ground*speed*.00043*Math.sin(t*41))
+    cam.position.copy(p.pos).add(local.set(this.lean-.123*offset,1.831-RIDE-bump+.059*reach,-.048-.113*reach).applyQuaternion(p.q))
+    // Gentle horizon compensation with a limit. When climbing a steep
+    // bank or rolling, the camera must remain inside the helmet's opening.
+    const up=pitch+clamp(this.tilt*.6-pitch,-.076,.076)
+    const roll=bank+clamp(this.roll*.59-bank,-.12,.12)
+    cam.rotation.set(up-.27-bump*.45-.083*reach,-p.heading-this.swing-.155*offset,roll,'YXZ')
+    cam.fov=71+speed*2.6*neck+2.35*reach+smooth(1.5,.56,cam.aspect)*22
+    if(first||t<this.lastDial||t-this.lastDial>=.046){
+      this.draw(g,pitch,bank);this.lastDial=t
+    }
+    if(this.lastMirror<0||t<this.lastMirror||t-this.lastMirror>=(scale<1?.09:1/24)){
+      this.reflect(g,renderer,scene);this.lastMirror=t
+    }
+  }
+}

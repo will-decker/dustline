@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 788 90" fill="#f8f8f4" fill-rule="evenodd">
+  <title>DUSTLINE</title>
+  <g transform="translate(15 1) skewX(-9.5)">
+    <path d="M0 0h74q31 0 31 29v30q0 29-31 29H0V32h29v34h37q10 0 10-10V32q0-10-10-10H0Z"/>
+    <path d="M114 0h29v57q0 10 10 10h24q10 0 10-10V0h29v62q0 26-29 26h-44q-29 0-29-26Z"/>
+    <path d="M230 66h65q5 0 5-5v-2q0-4-5-4l-45-2q-23-1-23-22v-7q0-24 26-24h72l-5 22h-59q-6 0-6 5v1q0 4 5 4l45 2q23 1 23 21v9q0 24-27 24h-76Z"/>
+    <path d="M335 0h99v23h-35v65h-29V23h-35Z"/>
+    <path d="M442 0h29v65h57v23h-86Z"/>
+    <path d="M537 0h29v88h-29Z"/>
+    <path d="M577 0h37l39 56V0h28v88h-37l-39-56v56h-28Z"/>
+    <path d="M692 0h79v22h-79Zm0 33h73v21h-44v12h50v22h-79Z"/>
+  </g>
+</svg>

@@ -1,0 +1,108 @@
+{
+  "nasa": [
+    {
+      "tag": "apollo15_rover_still",
+      "type": "image",
+      "title": "Astronaut David Scott on slope of Hadley Delta during Apollo 15 EVA",
+      "nasa_id": "as15-85-11451",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/apollo15_rover_still_0_as15-85-11451.jpg",
+      "url": "http://images-assets.nasa.gov/image/as15-85-11451/as15-85-11451~large.jpg"
+    },
+    {
+      "tag": "apollo15_rover_still",
+      "type": "image",
+      "title": "Apollo 15 lunar panorama",
+      "nasa_id": "jsc2011e118359",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/apollo15_rover_still_1_jsc2011e118359.jpg",
+      "url": "http://images-assets.nasa.gov/image/jsc2011e118359/jsc2011e118359~large.jpg"
+    },
+    {
+      "tag": "apollo17_boulder_still",
+      "type": "image",
+      "title": "Apollo 17 Mission image - Sta 6,Panoramic,LRV",
+      "nasa_id": "AS17-140-21493",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/apollo17_boulder_still_0_AS17-140-21493.jpg",
+      "url": "http://images-assets.nasa.gov/image/AS17-140-21493/AS17-140-21493~large.jpg"
+    },
+    {
+      "tag": "apollo17_boulder_still",
+      "type": "image",
+      "title": "Panoramic view of Station 5 (Camelot Crater) during Apollo 17 EVA-2",
+      "nasa_id": "as17-145-22183",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/apollo17_boulder_still_1_as17-145-22183.jpg",
+      "url": "http://images-assets.nasa.gov/image/as17-145-22183/as17-145-22183~large.jpg"
+    }
+  ],
+  "steam": [
+    {
+      "tag": "deliver_us_the_moon",
+      "game": "Deliver Us The Moon",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_deliver_us_the_moon_still_0.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/428660/54002ad675072403dd9fbab805c9fc2cc76a22fd/ss_54002ad675072403dd9fbab805c9fc2cc76a22fd.1920x1080.jpg?t=1794505192"
+    },
+    {
+      "tag": "deliver_us_the_moon",
+      "game": "Deliver Us The Moon",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_deliver_us_the_moon_still_1.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/428660/6c4d5dd7066072f5637d58506f1f970c2ffb7f9f/ss_6c4d5dd7066072f5637d58506f1f970c2ffb7f9f.1920x1080.jpg?t=1794505192"
+    },
+    {
+      "tag": "dirt_rally_2",
+      "game": "DiRT Rally 2.0",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_dirt_rally_2_still_0.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/690790/e484c8de9db381ffcbd89f473f37cc39b63dd482/ss_e484c8de9db381ffcbd89f473f37cc39b63dd482.1920x1080.jpg?t=1789553676"
+    },
+    {
+      "tag": "dirt_rally_2",
+      "game": "DiRT Rally 2.0",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_dirt_rally_2_still_1.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/690790/4e4f6f75bece9477cae3825d2e9a3ea1ea2bff8b/ss_4e4f6f75bece9477cae3825d2e9a3ea1ea2bff8b.1920x1080.jpg?t=1789553676"
+    },
+    {
+      "tag": "mad_max",
+      "game": "Mad Max",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_mad_max_still_0.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/234140/ss_b8abff49c2bb74a12ca6659d991df6d8bd8ce9e1.1920x1080.jpg?t=1780595138"
+    },
+    {
+      "tag": "mad_max",
+      "game": "Mad Max",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_mad_max_still_1.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/234140/ss_4695195fc9ac64c6b8d1e88607e31de7824ba81b.1920x1080.jpg?t=1780595138"
+    },
+    {
+      "tag": "starfield",
+      "game": "Starfield",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_starfield_still_0.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1716740/ss_4887dc140a637684ddcfca518458668409f946dc.1920x1080.jpg?t=1786648030"
+    },
+    {
+      "tag": "starfield",
+      "game": "Starfield",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_starfield_still_1.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1716740/ss_b2821283cb140cd5a6289a8160016b6a60d8f96e.1920x1080.jpg?t=1786648030"
+    },
+    {
+      "tag": "halo_mcc",
+      "game": "Halo: The Master Chief Collection",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_halo_mcc_still_0.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/976730/ss_ce40a85f9f7f3fa0f620a87f8919f3212ab8e46e.1920x1080.jpg?t=1791569963"
+    },
+    {
+      "tag": "halo_mcc",
+      "game": "Halo: The Master Chief Collection",
+      "type": "image",
+      "path": "/Users/reztek/AI/AI-GameDev/dustline/research/references/aaa_halo_mcc_still_1.jpg",
+      "url": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/976730/ss_62bbd86f4735893ef6cd53206cf8c93f87eb86ec.1920x1080.jpg?t=1791569963"
+    }
+  ]
+}

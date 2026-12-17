@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.cache/
+.DS_Store
+*.blend1
+*.blend2
+__pycache__/
+proof/
+DUSTLINE.html
+DUSTLINE-server.zip
+DUSTLINE-showcase.zip
+research/references/*.mp4
+research/references/*.webm
+research/references/*.mov
+research/references/*.jpg
+research/references/*.png

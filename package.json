@@ -1,0 +1,37 @@
+{
+  "name": "dustline",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server/start.ts --dev",
+    "build": "tsc --noEmit && vite build",
+    "offline": "node scripts/offline.mjs",
+    "package:server": "node scripts/package-server.mjs",
+    "release": "npm run build && npm run offline && npm run package:server",
+    "preview": "tsx server/start.ts",
+    "start": "tsx server/start.ts",
+    "lan": "tsx server/start.ts --lan --port 5190",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "playtest": "node scripts/playtest.mjs",
+    "pack:models": "node scripts/pack.mjs"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "0.12.0",
+    "@fontsource/barlow": "5.3.1",
+    "@fontsource/barlow-condensed": "5.3.1",
+    "@fontsource/ibm-plex-mono": "5.3.2",
+    "three": "0.187.0",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/three": "0.185.4",
+    "@types/ws": "8.18.1",
+    "esbuild": "0.28.2",
+    "meshoptimizer": "1.1.1",
+    "playwright-core": "1.66.0",
+    "tsx": "4.23.15",
+    "typescript": "6.0.3",
+    "vite": "8.4.1"
+  }
+}

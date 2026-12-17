@@ -1,0 +1,170 @@
+import RAPIER from '@dimforge/rapier3d-compat'
+import { Quaternion, Vector3 } from 'three'
+import { clamp, damp, GRAVITY, STEP, Course, smooth, line, separation } from './course'
+
+export const RADIUS=.54, AXLE=1.38, TRACK=1.065, RIDE=.842
+export const MASS=680
+const DROOP=.122, SQUASH=.215, HUB=RADIUS-RIDE
+const offset=new Vector3(),point=new Vector3(),spin=new Vector3(),lateral=new Vector3(),forward=new Vector3()
+export interface Drive { throttle:number; steer:number; brake:boolean; digital?:boolean }
+export class Corner {
+  center = new Vector3()
+  y=HUB; angle=0; rotation=0; slip=0; load=0; touching=true
+  constructor(readonly x:number, readonly z:number) {}
+}
+const COG={x:0,y:0,z:0},NO_ROT={x:0,y:0,z:0,w:1}
+export class Buggy {
+  readonly corners=[new Corner(-TRACK,-AXLE),new Corner(TRACK,-AXLE),new Corner(-TRACK,AXLE),new Corner(TRACK,AXLE)]
+  readonly pos=new Vector3()
+  readonly q=new Quaternion()
+  readonly vel=new Vector3()
+  readonly up=new Vector3()
+  readonly body:RAPIER.RigidBody
+  speed=0; drift=0; heading=0; yaw=0; steer=0; ground=4; air=0; lastFlight=0
+  compression=0; shock=0; rolled=0; landing=0; travel=0; longest=0; floatStart=0; jumpDistance=0
+  active=true
+  private takeoffX=0
+  // The crater has grip everywhere. The run still loses speed in loose shoulders.
+  get x(){return this.pos.x}
+  get s(){return -this.pos.z}
+  constructor(world:RAPIER.World,readonly course:Course,readonly arena=false) {
+    const spec=RAPIER.RigidBodyDesc.dynamic().setCanSleep(false).setAdditionalMassProperties(
+      MASS,COG,{x:MASS*1.27,y:MASS*1.64,z:MASS*.82},NO_ROT)
+    this.body=world.createRigidBody(spec)
+    for(const [w,h,d,off] of [[1.08,.275,1.57,-.01],[.57,.35,.83,.58]]) {
+      // Round bumper corners let two crossing rovers glance off one
+      // another. Keep the same chassis dimensions and underbody height.
+      const inset=arena?.18:0
+      world.createCollider(RAPIER.ColliderDesc.roundCuboid(w-inset,h-inset,d-inset,.084+inset).setDensity(0)
+        .setTranslation(0,off,0).setFriction(arena?.105:.25).setRestitution(arena?.13:.07),this.body)
+    }
+  }
+  reset(x=0,s=0,velocity=0,heading=0) {
+    this.active=true
+    this.body.setEnabled(true)
+    this.body.recomputeMassPropertiesFromColliders()
+    this.body.setTranslation({x,y:this.course.h(x,s)+RIDE,z:-s},true)
+    this.body.setRotation({x:0,y:-Math.sin(.5*heading),z:0,w:Math.cos(.5*heading)},true)
+    this.body.setLinvel({x:velocity*Math.sin(heading),y:0,z:-velocity*Math.cos(heading)},true)
+    this.body.setAngvel(COG,true)
+    this.body.resetForces(true); this.body.resetTorques(true)
+    this.ground=4
+    this.yaw=this.steer=this.compression=this.shock=this.air=this.lastFlight=this.rolled=0
+    this.takeoffX=x
+    this.travel=this.longest=this.floatStart=this.jumpDistance=this.landing=0
+    for(const c of this.corners){c.load=GRAVITY;c.angle=c.rotation=c.slip=0;c.y=HUB;c.touching=true}
+    this.sync(0)
+  }
+  hide(){this.active=false;this.body.setEnabled(false)}
+  sync(dt=STEP) {
+    this.vel.copy(this.body.linvel()); this.pos.copy(this.body.translation());this.q.copy(this.body.rotation())
+    this.up.set(0,1,0).applyQuaternion(this.q)
+    forward.set(0,0,-1).applyQuaternion(this.q)
+    this.heading=Math.atan2(forward.x,-forward.z)
+    this.speed=this.vel.x*Math.sin(this.heading)-this.vel.z*Math.cos(this.heading)
+    this.drift=this.vel.x*Math.cos(this.heading)+this.vel.z*Math.sin(this.heading)
+    this.yaw=-this.body.angvel().y
+    this.rolled=this.up.y<.22?this.rolled+dt:0
+    this.travel+=Math.abs(this.speed)*dt
+    // Update the rendered hubs at the end of the step. There is no separate
+    // decorative suspension cycle. Compression determines their position.
+    for(const c of this.corners){
+      c.center.set(c.x,HUB,c.z).applyQuaternion(this.q).add(this.pos)
+      const error=this.course.h(c.center.x,-c.center.z)+RADIUS-c.center.y
+      c.y=HUB+clamp(error/Math.max(.4,this.up.y),-DROOP,SQUASH)
+      c.center.addScaledVector(this.up,c.y-HUB)
+      const wheelSpeed=(this.speed-this.yaw*c.x)*Math.cos(c.angle)+(this.drift-this.yaw*c.z)*Math.sin(c.angle)
+      c.rotation-=wheelSpeed*dt/RADIUS
+    }
+  }
+  step(drive:Drive, maxSpeed=16.7, motor=1) {
+    const {body,course,vel,heading,speed,drift}=this
+    const w=body.angvel(),dt=STEP, v=Math.abs(speed)
+    const massStep=MASS*dt
+    const {throttle,steer,brake}=drive
+    this.steer=damp(this.steer,steer, Math.abs(steer)<.05?10:7.2,dt)
+    const lock=.49/(1+v*.20)
+    // A digital key has no half-lock. Let a quick tap make a small correction
+    // before full lock builds. Sustained turns retain the same maximum radius.
+    const progressive=drive.digital ? .65+.35*smooth(.69,.997,Math.abs(this.steer)) : 1
+    const angle=lock*this.steer*progressive
+    let contacts=0,load=0,maxPress=0
+    // Impulses at the four contact patches produce pitch, roll and airtime.
+    // Low-speed damping follows the compressed spring, with a progressive stop.
+    for(const c of this.corners) {
+      c.angle=c.z<0 ? angle : -.06*angle
+      offset.set(c.x,HUB,c.z).applyQuaternion(this.q)
+      point.copy(this.pos).add(offset)
+      const gy=course.h(point.x,-point.z), delta=gy+RADIUS-point.y
+      const vy=vel.y+w.z*offset.x-w.x*offset.z
+      const dy=.09
+      const slopeX=(course.h(point.x+dy,-point.z)-course.h(point.x-dy,-point.z))/(2*dy)
+      const slopeZ=(course.h(point.x,-point.z-dy)-course.h(point.x,-point.z+dy))/(2*dy)
+      const rel=vy-slopeX*(vel.x+w.y*offset.z)-slopeZ*(vel.z-w.y*offset.x)
+      c.touching=delta>=-DROOP&&this.up.y>.18
+      if(c.touching) {
+        const f=GRAVITY+delta*(delta<0?13.3:69)+Math.max(0,delta-.137)*260-rel*(rel<0?7.6:9.2)
+        c.load=clamp(f,0,49)*smooth(-DROOP,-.032,delta)
+        const j=c.load*massStep*.25
+        body.applyImpulseAtPoint({x:-slopeX*j,y:j,z:-slopeZ*j},point,true)
+        load+=c.load*.25
+        maxPress=Math.max(maxPress,c.load)
+        contacts++
+      } else c.load=0
+      c.slip=Math.abs(drift-this.yaw*c.z-speed*c.angle)+(brake?v*.5:0)
+    }
+    this.ground=contacts
+    this.shock=Math.max(this.shock*Math.exp(-12*dt),clamp((maxPress-9)*.038))
+    this.compression=damp(this.compression,load/GRAVITY,16,dt)
+    this.landing=0
+    if(!contacts) {
+      if(!this.air){this.floatStart=this.s;this.takeoffX=this.x}
+      this.air+=dt
+      this.longest=Math.max(this.longest,this.air)
+    } else if(this.air>0) {
+      if(this.air>.18){
+        this.lastFlight=this.air; this.landing=Math.max(.12,-vel.y)
+        this.jumpDistance=this.arena?Math.hypot(this.s-this.floatStart,this.x-this.takeoffX):this.s-this.floatStart
+      }
+      this.air=0
+    }
+    const grip=(contacts/4)*clamp(.72+load*.18,.72,1.12)
+    forward.set(Math.sin(heading),0,-Math.cos(heading))
+    lateral.set(Math.cos(heading),0,Math.sin(heading))
+    // Assisted tires allow useful acceleration at lunar gravity. A fixed
+    // lateral limit lets the rear move out in a fast turn. No grip in flight.
+    let push=throttle>0 ? (speed<-.2?8.5:clamp((maxSpeed-speed)*1.85,-7,5.9)) :
+      throttle<0 ? (speed>0?-9:Math.max(-3.5,(-5-speed)*3)) : -clamp(speed*4,-1.55,1.55)
+    if(throttle>0&&speed>=0&&push>0)push*=motor
+    if(brake) push=-clamp(speed*5,-11,11)
+    const rough=this.arena?0:smooth(4.7,12.5,separation(this.x,this.s))
+    push-=rough*clamp(speed*.57,-3,8.3)
+    // At walking speed the front and rear motors can counter-rotate. At
+    // speed, lock eases out and sustained cornering deliberately leaves slip.
+    const turnRate=this.arena?
+      this.steer*progressive*(speed<-.48?-1:1)*(brake?1.48:1.73-.99*smooth(1,17,v)) :
+      clamp(speed*Math.tan(angle)/(AXLE*1.88),-.59,.59)
+    const sideLimit=this.arena?(brake?4.6:11.9):brake?2.4:this.s>429?8.85-rough*1.3:6.2-rough*1.3
+    const bite=clamp(-drift*(brake?1.5:4.8),-sideLimit,sideLimit)
+    const impulse=forward.multiplyScalar(push).addScaledVector(lateral,bite).multiplyScalar(massStep*grip)
+    if(contacts) {
+      point.copy(this.pos);point.y-=.12
+      body.applyImpulseAtPoint(impulse,point,true)
+    }
+    // Attitude dampers check pitching at the lip without changing the flight path.
+    spin.set(-w.x*(contacts?2.4:3.3),
+             (this.yaw-turnRate)*grip*10*1.64 - w.y*(contacts?0:4.5),
+             -w.z*(contacts?1.8:2.2))
+    if(!contacts&&this.up.y>.48){
+      spin.x-=this.up.z*2.6; spin.z+=this.up.x*1.7
+    }
+    body.applyTorqueImpulse(spin.multiplyScalar(massStep),true)
+  }
+}
+
+// A pursuit controller runs on the same suspension and terrain as the player.
+export function pursue(car:Buggy,route:number,targetSpeed=16.7,offsetX=0):Drive{
+  const d=clamp(5+car.speed*.65,5,18), x=line(car.s+d,route)+offsetX
+  const desired=Math.atan2(x-car.x,d),err=Math.atan2(Math.sin(desired-car.heading),Math.cos(desired-car.heading))
+  return {throttle:car.speed<=targetSpeed+.35?1:0,steer:clamp(err*3.5-car.drift*.06,-1,1),brake:false}
+}
