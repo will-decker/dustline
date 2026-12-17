@@ -12,15 +12,40 @@ float occludedLight(vec3 world){
   if (any(lessThan(pt,vec3(.0)))||any(greaterThan(pt,vec3(1.))))return 1.;
   return texture(geologicalDepth,pt);
 }
-float filteredShade(vec3 world){
+// Receiver-plane PCF. The rotation is a continuous function of atlas
+// coordinates, so a moving camera or an export tile never reseeds the disk.
+float filteredShade(vec3 world,vec2 slope){
   if (geologicalReady < .5) return 1.;
   vec3 pt=(geologicalVP*vec4(world,1.)).xyz*.5+.5;
   if (any(lessThan(pt,vec3(.0)))||any(greaterThan(pt,vec3(1.))))return 1.;
-  vec2 texel=1./vec2(textureSize(geologicalDepth,0));
-  vec3 u=vec3(texel*vec2(.484,.238),0.);
-  vec3 v=vec3(texel*vec2(-.238,.484),0.);
-  return .25*(texture(geologicalDepth,pt+u)+texture(geologicalDepth,pt-u)+
-             texture(geologicalDepth,pt+v)+texture(geologicalDepth,pt-v));
+  vec2 resolution=vec2(textureSize(geologicalDepth,0));
+  vec2 cell=pt.xy*resolution,texel=1./resolution;
+  // Only compensate for the uphill part of the offset to the nearest
+  // texel centre. A constant large depth push detaches contact shadows.
+  vec2 residual=(cell-floor(cell)-.5)*texel;
+  pt.z-=.000004+min(.000025,.19*max(0.,dot(residual,slope)));
+  float farField=smoothstep(16.,83.,distance(world,cameraPosition));
+  vec2 radius=texel*mix(vec2(.42,.35),vec2(.93,1.08),farField);
+  float phi=dot(cell,vec2(.3696,.2871));
+  vec2 basis=vec2(cos(phi),sin(phi));
+  float total=texture(geologicalDepth,pt);
+  for(int i=0;i<6;i++){
+    vec2 o=basis*radius*sqrt((float(i)+.5)/6.);
+    total+=texture(geologicalDepth,pt+vec3(o,dot(slope,o)));
+    basis=mat2(-.737369,.675490,-.675490,-.737369)*basis;
+  }
+  return total/7.;
+}
+float filteredShade(vec3 world){
+  // Ground plane projected into the 1478 x 232 m orthographic field.
+  return filteredShade(world,vec2(0.,.639));
+}
+float filteredShade(vec3 world,vec3 normalWS){
+  // Project a panel's plane into the same field, limiting the correction
+  // on surfaces nearly parallel to the light.
+  vec3 n=(geologicalVP*vec4(normalWS,0.)).xyz*vec3(739.,116.,715.);
+  vec2 slope=clamp(n.xy*vec2(1478.,232.)/(1430.*max(.23,-n.z)),vec2(-1.8,-.7),vec2(1.8,.7));
+  return filteredShade(world,slope);
 }`
 export class SunAtlas {
   view=new T.OrthographicCamera(-739,739,136,-96,10,1440)
@@ -30,7 +55,9 @@ export class SunAtlas {
     const w=Math.min(8192,renderer.capabilities.maxTextureSize),h=Math.round(w/4)
     const depth=new T.DepthTexture(w,h)
     depth.compareFunction=T.LessEqualCompare;depth.magFilter=depth.minFilter=T.LinearFilter
-    this.target=new T.WebGLRenderTarget(w,h,{depthTexture:depth,format:T.RedFormat})
+    // Eight bits would quantize the blocker estimate in 5.6 metre steps.
+    const type=renderer.extensions.has('EXT_color_buffer_float')?T.HalfFloatType:T.UnsignedByteType
+    this.target=new T.WebGLRenderTarget(w,h,{depthTexture:depth,format:T.RedFormat,type})
     // The comparison texture stays sharp. The colour plane stores inverse
     // depth too. One coarser mip estimates distance to a wide sun blocker.
     this.target.texture.generateMipmaps=true
