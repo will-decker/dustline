@@ -4,7 +4,7 @@ import { clamp, CRATER, GATE_HALF, GATE_X, GATES, POST_DISTANCE, DISH, RIM, GOAL
 import { GOAL_RADIUS } from '../simulation/arena'
 import { distantShadow,type SunAtlas } from './sun'
 import { hardware } from './models'
-import { surveyMap,surveySampling,type Landscape } from './terrain'
+import { localLighting,surfaceLights,surveyMap,surveySampling,transfer,type Landscape } from './terrain'
 import type { Encounter } from '../simulation/encounter'
 
 const tmp=new T.Object3D()
@@ -13,7 +13,7 @@ const buriedRim=relics.slice(1+wrecks.length)
 function chips(m:Landscape,atlas:SunAtlas){
   const mat=new T.MeshStandardMaterial({color:0x89898a,roughness:.96,metalness:.014})
   mat.onBeforeCompile=s=>{
-    Object.assign(s.uniforms,atlas.uniform)
+    Object.assign(s.uniforms,atlas.uniform,surfaceLights(atlas))
     s.uniforms.soil={value:m.powder}
     s.uniforms.clasts={value:m.gravel}
     s.uniforms.survey={value:surveyMap(m.course)}
@@ -26,7 +26,7 @@ function chips(m:Landscape,atlas:SunAtlas){
     float radius=length(instanceMatrix[0].xyz);
     float floorY=bedrock(surveyUV(vec2(globalPoint.x,-globalPoint.z)));
     footing=vec2(globalPoint.y-floorY,radius);`)
-    s.fragmentShader=distantShadow+stone+'uniform sampler2D soil,clasts;\n'+s.fragmentShader.replace('#include <color_fragment>',`
+    s.fragmentShader=distantShadow+surveySampling+localLighting+stone+'uniform sampler2D soil,clasts;\n'+s.fragmentShader.replace('#include <color_fragment>',`
     #include <color_fragment>
     vec3 rockN=normalize(groundN);
     vec3 a=pow(abs(rockN),vec3(4.));
@@ -65,7 +65,11 @@ function chips(m:Landscape,atlas:SunAtlas){
       float sunlight=filteredShade(globalPoint+normalize(groundN)*.149+vec3(.16,.051,.049));
       reflectedLight.directDiffuse*=mix(.045,1.,sunlight);
       reflectedLight.directSpecular*=sunlight;
-      reflectedLight.indirectDiffuse*=.72-.43*base;
+      reflectedLight.indirectDiffuse*=.84-.49*base;
+      vec3 face=transformDirectionByInverseViewMatrix(normal,viewMatrix);
+      vec3 lamps=localLight(globalPoint,face,roverSpace(globalPoint));
+      float bounce=(1.-sunlight)*(.076+.046*face.x+.021*face.z);
+      reflectedLight.indirectDiffuse+=diffuseColor.rgb*(lamps*4.3+vec3(1.08,1.,.94)*bounce);
       reflectedLight.indirectSpecular*=.53-.31*base;
     `)
   }
@@ -126,18 +130,34 @@ function scree(scene:T.Scene,c:Course,glb:T.Group,material:T.MeshStandardMateria
       rocks.push({x:a,s:b,r,angle:angle+talus()*.46,sizeY:.43+talus()*.49,kind:6+j%3})
     }
   }
-  // The nine buried rim colliders already mark the torn edge of DS-04.
-  // Stack large broken faces inside those volumes, then grade down to a
-  // shallow fan of spall on the approach side of each fracture.
+  // Low, partly buried fans on the exposed lip of the basin. A few
+  // fractured plates cast longer shadows than the surrounding gravel.
+  // Keep both trench and jump tracks free of the larger fragments.
+  for(const [cx,cs,radius,yaw] of [[-12.8,665,.31,.45],[-4.86,686.7,.32,1.21],
+    [2.19,693.8,.38,.67],[4.6,701,.27,.78],[-11.6,709,.41,-.4],[9.7,728,.36,-.62]]){
+    const u=Math.cos(yaw),v=Math.sin(yaw)
+    for(let i=0;i<19;i++){
+      const along=i===0?0:(talus()-.42)*3.91,across=i===0?0:(talus()-.5)*1.28
+      const x=cx+along*u-across*v,s=cs+along*v+across*u
+      const r=i===0?radius:radius*(.13+.52*talus()**2)/(1+.44*Math.abs(along))
+      if(separation(x,s)<1.96+r)continue
+      rocks.push({x,s,r,angle:yaw+.58*talus(),sizeY:.56+.24*talus(),kind:6+i%3})
+    }
+  }
+  // Keep a solid core at each buried rim collider. The two broken
+  // longerons landed at the west end, where the clasts pile up and a
+  // skirt of smaller fragments runs out towards the approaching driver.
   const ejecta=randomSequence(403117)
-  for(const foot of buriedRim){
-    for(let j=0;j<47;j++){
-      const spread=j<5?.55:1.35,angle=ejecta()*Math.PI*2
-      const x=foot.x+Math.sin(angle)*foot.r*spread*ejecta()
-      const s=foot.s+Math.cos(angle)*foot.r*spread*ejecta()-Math.min(j,10)*.144
-      const r=foot.r*(j===0?.92:j<5?.32+.38*ejecta():.031+.26*ejecta()**3)
+  for(const [i,foot] of buriedRim.entries()){
+    const crush=1-smooth(3,18,Math.abs(foot.x-26))
+    for(let j=0;j<14+crush*85;j++){
+      const angle=ejecta()*Math.PI*2,scale=foot.r
+      const spread=j<5?.51:1.08+crush*.7
+      const x=foot.x+Math.sin(angle)*scale*spread*ejecta()
+      const s=foot.s+Math.cos(angle)*scale*spread*ejecta()-Math.min(1,j/10)*(1+crush*3.8)
+      const r=scale*(j===0?.94:j<5?.26+(.23+.27*crush)*ejecta():.03+(.14+.18*crush)*ejecta()**3)
       if(separation(x,s)<7+r)continue
-      rocks.push({x,s,r,angle:angle*.33+.56,sizeY:(j<5?.87:.59)+.58*ejecta(),kind:j<5?j:6+j%3})
+      rocks.push({x,s,r,angle:angle*.31+.58,sizeY:(j<5?.79+crush*.52:.57)+.41*ejecta(),kind:j<5?(i+j)%6:6+j%3})
     }
   }
   for(const b of rocks){
@@ -196,10 +216,11 @@ class Fragments {
           const plate=a%5===0
           if(plate||a%5>2){x=(i+rand())*8;z=(j+rand())*8}
           else {x+=(rand()-.5)*.84;z+=(rand()-.5)*.72}
-          const r=plate?.056+rand()**2*.099:.015+rand()**2*.056
-          tmp.position.set(x,this.c.h(x,z)-r*(plate?.124:.19),-z)
+          const shoulder=smooth(1.3,4.3,separation(x,z))
+          const r=plate?.059+.045*shoulder+rand()**2*(.078+.105*shoulder):.018+rand()**2*(.053+.031*shoulder)
+          tmp.position.set(x,this.c.h(x,z)-r*(plate?.15:.19),-z)
           tmp.rotation.set(.58*(rand()-.5),rand()*6.283,.67*(rand()-.5))
-          tmp.scale.set(r,r*(plate?.36+rand()*.29:.63+rand()*.54),r*(plate?.8:.95))
+          tmp.scale.set(r,r*(plate?.49+rand()*.29:.63+rand()*.54),r*(plate?.8:.95))
           tmp.updateMatrix()
           const l=.48+.514*rand()
           this.stones[group].setMatrixAt(k*this.perCell+a,tmp.matrix)
@@ -463,6 +484,66 @@ class Signals {
   }
 }
 
+// Same paraboloid and nonuniform expansion joints as art/deepspace.py.
+// Use its coordinates for both the reflector skin and the torn ends, so
+// the break still lines up with the foot of the dish from either route.
+const rings=[3.1,5.6,8.2,11.6,15.4,19,22.3,25.8,29.59,34]
+const dishNormal=new T.Vector3(-.39,.654,.648).normalize()
+const dishU=new T.Vector3(.857,0,.515).normalize()
+const dishV=new T.Vector3().crossVectors(dishNormal,dishU).normalize()
+function petal(k:number,r:number,h=0){
+  const a=k*Math.PI/20
+  return new T.Vector3(0,14,0).addScaledVector(dishU,r*Math.cos(a))
+    .addScaledVector(dishV,r*Math.sin(a)).addScaledVector(dishNormal,r*r*.0077+h)
+}
+function reflectorSkin(source:T.BufferGeometry){
+  // Restore the missing tiles outside the failed sectors 21–24. Give
+  // the additions the exported ceramic finish and merge into the same
+  // draw so both the silhouette and the sun atlas see the solid skin.
+  const pieces=[source],rand=randomSequence(41224)
+  const plate=(k:number,j:number)=>{
+    const tile=new T.BoxGeometry(1,1,1,1,2,1)
+    tile.deleteAttribute('uv')
+    const pos=tile.getAttribute('position')
+    const tint=159+Math.floor(rand()*47)
+    const color=new Uint8Array(4*pos.count),finish=new Uint8Array(4*pos.count)
+    const inner=rings[j]+.041,outer=rings[j+1]-.041
+    const arc=1-.052/(inner*Math.PI/20)
+    for(let n=0;n<pos.count;n++){
+      const r=pos.getX(n)<0?inner:outer
+      const side=pos.getZ(n)
+      const p=petal(k+.5+pos.getY(n)*arc,r,(side-.5)*.074)
+      pos.setXYZ(n,p.x,p.y,p.z)
+      color.set([tint,tint-5,tint-13,255],4*n)
+      finish.set([56,124,5,side>0?202:126],4*n)
+    }
+    tile.computeVertexNormals()
+    tile.setAttribute('color',new T.BufferAttribute(color,4,true))
+    tile.setAttribute('_surface',new T.BufferAttribute(finish,4,true))
+    pieces.push(tile)
+  }
+  for(const [k,first] of [[5,5],[6,3],[7,4],[8,6],[13,8],[31,7],[32,6],[33,7],[38,8]]){
+    for(let j=first;j<rings.length-1;j++)plate(k,j)
+  }
+  for(const [k,j] of [[2,5],[3,4],[11,7],[17,7],[26,5],[27,5],[12,2],[28,8],[36,7]])plate(k,j)
+  return mergeGeometries(pieces)
+}
+
+// Reuse the marked HADLEY sign, its switchgear and the surviving bays.
+// End the span at the -12 m joint. Clip the long rails to the same plane
+// without changing the shared GLB or leaving an isolated western pier.
+const lastBay=-12.11
+function checkpointArm(source:T.BufferGeometry){
+  const g=source.clone(),p=g.getAttribute('position'),index=g.index!
+  const faces:number[]=[]
+  for(let i=0;i<index.count;i+=3){
+    const a=index.getX(i),b=index.getX(i+1),c=index.getX(i+2)
+    if(Math.max(p.getX(a),p.getX(b),p.getX(c))>lastBay)faces.push(a,b,c)
+  }
+  for(let i=0;i<p.count;i++)if(p.getX(i)<lastBay)p.setX(i,lastBay)
+  return g.setIndex(faces)
+}
+
 // The fixtures are expressed in the same Y-up local coordinates as the
 // exported meshes. Curves are merged once. Only the loose ends can swing.
 class Harness {
@@ -485,42 +566,32 @@ class Harness {
     this.cables.push(tube)
   }
   gantry(origin:T.Vector3){
-    for(const sign of [-1,1]){
-      const p=origin.clone().add(new T.Vector3(sign*16.3,9.15,1.34))
-      this.wire(p,p.clone().add(new T.Vector3(-sign*2.16,-4.23,1.19)),new T.Vector3(sign*.72,-.16,.69),.055)
-      this.wire(p,p.clone().add(new T.Vector3(-sign*8.47,0.,-.22)),new T.Vector3(0,-1.52,.49),.071,true)
-    }
+    const p=origin.clone().add(new T.Vector3(16.3,9.15,1.34))
+    this.wire(p,p.clone().add(new T.Vector3(-2.16,-1.93,1.19)),new T.Vector3(.72,-.16,.69),.055)
+    this.wire(p,p.clone().add(new T.Vector3(-8.47,0.,-.22)),new T.Vector3(0,-1.52,.49),.071,true)
   }
   dish(dish:T.Mesh,lights:Signals){
-    // DS-04 has 40 radial longerons. Reconstruct its parabolic rim to
-    // register the strobes on the existing caps and wires on the torn ribs.
-    const normal=new T.Vector3(-.39,.654,.648).normalize()
-    const u=new T.Vector3(.857,0,.515).normalize(),v=new T.Vector3().crossVectors(normal,u).normalize()
-    const rim=(k:number,r:number,h:number)=>{
-      const a=k*Math.PI/20
-      return new T.Vector3(0,14,0).addScaledVector(u,r*Math.cos(a)).addScaledVector(v,r*Math.sin(a))
-        .addScaledVector(normal,r*r*.0077+h).applyMatrix4(dish.matrix)
-    }
+    const rim=(k:number,r:number,h:number)=>petal(k,r,h).applyMatrix4(dish.matrix)
     for(const k of [0,5,10,15,20,25,35]){
       const p=rim(k,34,1.07)
       lights.add(Profile.lens,Circuit.alarm,p,p,5.42,k%10?0xff7018:0xff2811,4.2,k*.029)
     }
-    for(const [k,r,length,reach] of [[6,33.9,13,2.9],[13,34,8.6,-2.4],[20,34,13.4,-1.25],[22,25.8,9.4,-2.57],[38,34,9.6,1.6]]){
+    for(const [k,r,length,reach] of [[20,34,13.4,1.25],[22,25.8,9.4,-2.57],[24,22.3,7.9,2.8]]){
       const p=rim(k,r,-.34)
       const q=p.clone().add(new T.Vector3(reach,-length,2.68))
       this.wire(p,q,new T.Vector3(-reach*.68,.48,2.48),.093)
     }
-    this.wire(rim(15,34,-.33),rim(20,34,-.33),new T.Vector3(-2.54,-7.62,3.79),.073,true)
+    this.wire(rim(20,34,-.33),rim(23,19,-.33),new T.Vector3(.86,-6.62,4.79),.088,true)
     const left=rim(21,34,-.23),right=rim(22,22.32,-.19)
     const tip=left.clone().lerp(right,.38).add(new T.Vector3(0,-5.7,2.74))
     const other=tip.clone().add(new T.Vector3(1.65,-.71,.34))
     this.wire(left,tip,new T.Vector3(-1.1,-1.06,1.57),.108,true)
     this.wire(right,other,new T.Vector3(.65,-.98,1.48),.096,true)
     lights.fault(tip,other,0)
-    // A second severed connection at the absent upper-right petal.
-    const hot=rim(2.2,19.5,.82),cold=rim(2.81,20.9,1.12)
-    this.wire(rim(2,22.3,-.27),hot,new T.Vector3(.48,-1.03,1.37),.09,true)
-    this.wire(rim(3,22.3,-.27),cold,new T.Vector3(.49,-.73,.93),.09,true)
+    // Both short circuits follow the same severed feed.
+    const hot=rim(23.31,20.9,.82),cold=rim(23.82,22.2,1.12)
+    this.wire(rim(23,22.3,-.27),hot,new T.Vector3(.48,-1.03,1.37),.09,true)
+    this.wire(rim(24,22.3,-.27),cold,new T.Vector3(.49,-.73,.93),.09,true)
     lights.fault(hot,cold,1.49)
   }
   build(scene:T.Scene,clockTime:{value:number}){
@@ -671,15 +742,15 @@ function verge(s:number,side:number,setback:number,halfDepth=3){
   return side*(limit+setback)
 }
 
-function collectors(w:Works,c:Course,stations:number[],side:number,outer=false){
+// One tracker farm climbs the east bank. The near leaf has torn off
+// its lower cell pack, the next drive has slumped against its stops.
+function collectors(w:Works,c:Course){
   let previous:T.Vector3|undefined
-  for(const s of stations){
-    const x=verge(s,side,outer?39.2:side<0&&s<48?20.4:16.45,6)
-    const foot=c.h(x,s),road=c.h(line(s),s)
-    const h=outer?Math.max(foot+5.9,road+8.7):Math.max(foot+6.15,road+(side>0?Math.max(6.5,(x-line(s))*.267):7.03))
+  for(const [s,setback,pitch,yaw,damage] of [[118,23,-.91,.29,-1],[139,16.8,-.64,.19,1],[161,24,-1.04,.38,0]]){
+    const x=verge(s,1,setback,7),foot=c.h(x,s)
+    const h=Math.max(foot+6.75,c.h(line(s),s)+.264*(x-line(s)))
     const pivot=point(x,h,-s)
-    const q=turn(-.934+.062*Math.sin(s*.35),.29+.036*Math.cos(s*.18))
-    const local=(a:number,b:number,d:number)=>point(a,b,d).applyQuaternion(q).add(pivot)
+    const tracker=turn(pitch,yaw)
     // Paired cast footings, insulated drive and forked elevation yoke.
     w.box(point(x,foot-.56,-s),3.47,3.94,3.11,oxide)
     w.box(point(x,foot+1.39,-s),3.58,.19,3.23,steel)
@@ -688,252 +759,266 @@ function collectors(w:Works,c:Course,stations:number[],side:number,outer=false){
     w.box(point(x,foot+2.15,-s),1.38,.58,1.4,oxide)
     w.box(point(x,foot+2.38,-s),1.43,.146,1.43,amber)
     w.box(point(x,h-.94,-s),2.19,.84,1.73,oxide)
-    if(!outer){
-      w.box(point(x,foot+.61,-s+1.561),1.83,1.21,.094,seal)
-      for(let j=0;j<4;j++)w.box(point(x,foot+.43+j*.191,-s+1.62),1.59,.08,.096,steel)
-      for(const sign of [-1,1]){
-        w.box(point(x+sign*.47,(h+foot)*.5,-s+.68),.14,h-foot-2.66,.21,titanium)
-        w.box(point(x+sign*1.24,foot+.36,-s+1.52),.24,1.85,.22,steel)
-      }
-      const socket=point(x,foot+2.09,-s+.69)
-      w.cable(socket,point(x+1.18,foot+.62,-s+1.65),.68,.073)
-    }
-    w.beam(local(-9.46,0,-.47),local(9.46,0,-.47),.258,steel,true)
+    w.box(point(x,foot+.61,-s+1.561),1.83,1.21,.094,seal)
+    for(let j=0;j<4;j++)w.box(point(x,foot+.43+j*.191,-s+1.62),1.59,.08,.096,steel)
     for(const sign of [-1,1]){
-      w.beam(point(x+sign*.56,foot+1.13,-s),local(sign*4.4,0,-.47),.38,oxide)
-      w.beam(local(sign*4.4,0,-.47),local(sign*8.7,0,-.17),.17,titanium)
-      w.box(local(sign*4.38,0,-.43),1.04,.92,.91,steel,q)
-      w.box(local(sign*4.38,0,-.44),.59,.96,.96,amber,q)
+      w.box(point(x+sign*.47,(h+foot)*.5,-s+.68),.14,h-foot-2.66,.21,titanium)
+      w.box(point(x+sign*1.24,foot+.36,-s+1.52),.24,1.85,.22,steel)
     }
+    const socket=point(x,foot+2.09,-s+.69)
+    w.cable(socket,point(x+1.18,foot+.62,-s+1.65),.68,.073)
+    const bus=point(x-1.12,h-2.17,-s)
+    w.box(bus,1.37,.98,1.28,oxide)
+    w.box(up(bus,.39),1.46,.096,1.39,titanium)
+    if(previous){
+      w.cable(previous,bus,1.29,.11)
+      w.cable(up(previous,.3),up(bus,.3),.96,.067)
+    }
+    previous=bus
     for(const wing of [-1,1]){
-      // Split leaves with a daylight gap through the tracker shaft.
-      w.box(local(wing*4.91,0,0),9.54,9.06,.16,oxide,q)
-      w.box(local(wing*4.91,0,.12),9.38,8.87,.058,0x25333e,q,2)
-      for(const y of [-4.48,.01,4.48])w.box(local(wing*4.91,y,.069),9.59,.094,.26,steel,q)
+      const broken=damage===wing
+      const q=tracker.clone()
+      if(broken)q.multiply(wing<0?turn(.24,-.37,.61):turn(-.44,.59,-.51))
+      const leaf=(a:number,b:number,d:number)=>point(a*wing,b,d).applyQuaternion(q).add(pivot)
+      w.beam(leaf(0,0,-.47),leaf(9.46,0,-.47),.258,steel,true)
+      w.beam(point(x+wing*.56,foot+1.13,-s),leaf(broken?2.2:4.4,0,-.47),.38,oxide)
+      w.beam(leaf(4.4,0,-.47),leaf(8.7,0,-.17),.17,titanium)
+      w.box(leaf(4.38,0,-.43),1.04,.92,.91,steel,q)
+      w.box(leaf(4.38,0,-.44),.59,.96,.96,amber,q)
+      // Leave the bare frame around the missing quadrant. A torn feed
+      // hangs from the bus instead of passing through the failed hinge.
+      if(broken)w.cable(leaf(4.9,0,.17),leaf(9.52,-2.2,.21),1.76,.061)
+      else w.cable(bus,leaf(4.8,-1.9,-.57),1.15,.067)
+      for(const a of [2.56,7.26])for(const b of [-2.25,2.25]){
+        if(broken&&a>5&&b<0)continue
+        w.box(leaf(a,b,0),4.7,4.48,.16,oxide,q)
+        w.box(leaf(a,b,.12),4.57,4.33,.058,0x25333e,q,2)
+      }
+      for(const y of [-4.48,.01,4.48])w.box(leaf(4.91,y,.069),9.59,.094,.26,steel,q)
       for(const dx of [.24,4.91,9.58]){
-        w.box(local(wing*dx,0,-.024),.101,9.14,.41,titanium,q)
-        w.beam(local(wing*dx,-3.94,-.2),local(wing*dx,0,-.91),.13,steel)
-        w.beam(local(wing*dx,3.94,-.2),local(wing*dx,0,-.91),.13,steel)
+        w.box(leaf(dx,0,-.024),.101,9.14,.41,titanium,q)
+        for(const y of [-3.94,3.94])w.beam(leaf(dx,y,-.2),leaf(dx,0,-.91),.13,steel)
       }
-    }
-    if(!outer){
-      const bus=point(x-side*1.12,h-2.17,-s)
-      w.box(bus,1.37,.98,1.28,oxide)
-      w.box(up(bus,.39),1.46,.096,1.39,titanium)
-      w.cable(bus,local(-side*4.8,-1.9,-.57),1.65,.076)
-      if(previous){
-        w.cable(previous,bus,1.29,.11)
-        w.cable(up(previous,.3),up(bus,.3),.96,.067)
-      }
-      previous=bus
     }
   }
+  w.batch(139,420)
 }
-function bridge(w:Works,c:Course,signals:Signals,s:number,high:boolean){
-  const left=verge(s,-1,high?16.6:14.7,6),right=verge(s,1,high?17.8:14.7,6)
-  const mid=(left+right)*.5,span=right-left,depth=high?3.15:2.28
-  let ground=-Infinity
-  for(let z=s-5;z<=s+5;z++)for(let x=left;x<=right;x++)ground=Math.max(ground,c.h(x,z))
-  const deck=ground+(high?11.42:10.71),top=deck+(high?5.06:3.71)
-  const at=(x:number,y:number,d=0)=>point(x,y,-s+d)
-  const count=high?12:10,step=span/count
-  const mainPier=s===318?-1:1
-  // Closed box girder, two open trusses, a grated shoulder and EVA rails.
-  w.box(at(mid,deck),span+7.8,.89,depth*2,oxide)
-  if(high)w.box(at(mid,top),span+8.4,.51,depth*2+.52,steel)
-  // Exposed service trays along the soffit, extending through the supports.
+// A cable-stayed transfer arm reaches out from the switch house. The
+// free end leaves the Earth sightline open on the west side of the road.
+function bridge(w:Works,c:Course,signals:Signals){
+  const {s,deck,lights}=transfer
+  const left=-9.4,pier=verge(s,1,18,6),end=86,tip=pier+4.1
+  const mid=(left+end)*.5,span=end-left,depth=3.15,top=deck+22.8
+  const at=(x:number,y:number,d=0)=>point(x,y,d-s)
+  const alarm=(x:number,y:number,phase:number)=>{
+    const p=at(x,y+1.17,depth)
+    w.beam(at(x,y,depth),p,.15,oxide,true)
+    w.box(p,.32,.44,.32,amber)
+    signals.add(Profile.lens,Circuit.alarm,p,p,4.3,0xff4013,3.7,phase)
+  }
+  // The two steel box girders thicken at the pier. A recessed track,
+  // transverse diaphragms and paired service lines read from below.
+  w.box(at(mid,deck),span,.94,depth*2,oxide)
   for(const side of [-1,1]){
-    w.box(at(mid,deck-.53,side*depth*.62),span+6.87,.33,.61,steel)
-    w.beam(at(left-2,deck-.77,side*depth*.43),at(right+2,deck-.77,side*depth*.43),.184,side>0?oxide:amber,true)
-  }
-  for(let j=0;j<=count;j++){
-    const x=left+step*j
-    w.box(at(x,deck-.71),.27,.21,depth*2+.17,titanium)
-    if(j<count)w.beam(at(x,deck-.61,-depth),at(x+step,deck-.61,depth),.146,oxide)
-    if(!high)w.box(at(x,top),.37,.33,depth*2,steel)
-  }
-  for(const sign of [-1,1]){
-    const z=sign*depth
-    w.box(at(mid,deck,z),span+8.22,.95,.39,titanium)
-    w.box(at(mid,deck+.17,z+sign*.22),span+8.3,.156,.064,seal)
-    w.box(at(mid,top,z),span+8.41,.62,.62,paint)
-    w.box(at(mid,top+1.52,z),span+7.97,.092,.091,amber)
-    for(let j=0;j<=count;j++){
-      const x=left+j*step
-      w.box(at(x,(top+deck)*.5,z),.23,top-deck,.26,steel)
-      w.box(at(x,top+1,z),.094,1.1,.094,titanium)
-      if(j===count)continue
-      const y=j%2?top:deck
-      w.beam(at(x,y,z),at(x+step,deck+top-y,z),high?.42:.32,j%5===1?amber:high?paint:steel)
-      w.box(at(x,y,z+sign*.19),.91,.87,.19,oxide)
-      for(const offset of [-.28,.28])w.box(at(x+offset,y,z+sign*.312),.115,.115,.088,titanium)
-    }
-    // All diagonals below the deck stay on the outside of the safety margin.
-    const x=sign>0?right:left,base=c.h(x,s)
-    const crown=top+(high&&sign===mainPier?7.13:2.72)
-    w.box(at(x,base-.19),5.42,5.82,depth*2+1.54,oxide)
-    w.box(at(x,base+2.47),5.62,.62,depth*2+1.74,titanium)
-    w.box(at(x,base+2.94),4.71,.37,depth*2+1.12,seal)
-    for(const side of [-1,1]){
-      const u=side*depth
-      w.box(at(x,(base+crown)*.5,u),2.22,crown-base,1.58,paint)
-      w.box(at(x+sign*.93,(base+crown)*.5,u),.53,crown-base,1.81,steel)
-      w.box(at(x,base+4.36,u),2.31,1.86,1.68,amber)
-      w.box(at(x,base+5.81,u),2.38,.41,1.72,seal)
-      w.beam(at(x,base+4,u),at(x-sign*6.7,deck,u),.87,steel)
-      w.beam(at(x,deck-5,u),at(x-sign*6.7,deck,u),.4,paint)
-    }
-    for(const offset of [-1,1]){
-      w.box(at(x+offset*2.29,base+1.02,depth+.8),.34,2.74,.21,steel)
-      w.box(at(x+offset*.73,(base+deck)*.5,depth+.84),.16,deck-base-4,.19,oxide)
-      w.beam(at(x-sign*1.22,base+2.9,offset*depth),at(x-sign*1.22,deck-.56,offset*depth),.13,titanium,true)
-    }
-    const ladder=x+sign*1.73
-    for(const a of [-1,1])w.box(at(ladder+.45*a,(base+deck)*.5+1,depth+1.01),.074,deck-base-2,.079,titanium)
-    for(let i=base+2.41;i<deck;i+=.43)w.box(at(ladder,i,depth+1.01),.91,.076,.08,steel)
-    w.box(at(x,deck+2.02),6.92,4.39,depth*2+2.3,high?paint:steel)
-    w.box(at(x,deck+2.06,depth+1.18),6.29,3.71,.21,oxide)
-    w.box(at(x-sign*2.09,deck+2.11,depth+1.36),1.07,3.76,.25,amber)
-    for(let j=0;j<7;j++)w.box(at(x+sign*.66,deck+1.11+j*.28,depth+1.37),3.31,.119,.38,titanium)
-    for(let i=0;i<4;i++){
-      const y=base+2.73+(deck-base-2.73)*i/4
-      w.beam(at(x,y,i%2?depth:-depth),at(x,y+(deck-base-2.73)/4,i%2?-depth:depth),.54,oxide)
-    }
-    w.box(at(x,crown),2.73,.84,depth*2+1.29,steel)
-    w.box(at(x,crown-.84),2.48,1.23,depth*2+.98,amber)
-    const lamp=at(x,crown+1.04,depth)
-    w.beam(at(x,crown,depth),lamp,.15,oxide,true)
-    signals.add(Profile.lens,Circuit.alarm,lamp,lamp,4.1,0xff3f14,3.7,s*.011)
-    if(high&&sign===mainPier){
-      w.box(at(x,(crown+top)*.5),1.28,crown-top,depth*2,oxide)
-      for(const u of [-depth,depth])for(const offset of [10,16,24]){
-        const q=at(x-sign*offset,top,u)
-        w.beam(at(x,crown-.78,u),q,.116,steel,true)
-        w.box(q,.83,.78,.86,amber)
+    const z=side*depth
+    w.box(at(mid,deck+.11,z),span,.99,.47,titanium)
+    w.box(at(mid,deck+.13,z+side*.26),span,.19,.074,seal)
+    w.box(at(mid,deck-.64,z*.49),span,.34,.56,steel)
+    w.beam(at(left,deck-.78,z*.68),at(end,deck-.78,z*.68),.17,side>0?oxide:amber,true)
+    w.beam(at(left,deck+1.27,z),at(pier,deck+3.71,z),.48,paint)
+    w.beam(at(pier,deck+3.71,z),at(end,deck+2.41,z),.48,paint)
+    for(const [lo,hi,base,rise,count] of [[left,pier,1.27,2.44,8],[pier,end,3.71,-1.3,6]]){
+      for(let j=0;j<count;j++){
+        const x=lo+(hi-lo)*j/count,next=x+(hi-lo)/count
+        const h=base+rise*j/count
+        w.box(at(x,deck+h*.5,z),.21,h,.21,steel)
+        w.beam(at(x,deck+(j%2?h:0),z),at(next,deck+(j%2?0:h+rise/count),z),.26,steel)
+        if(side>0)w.box(at(x,deck-.63),.23,.17,depth*2+.18,titanium)
       }
     }
-    const socket=at(x-sign*4.46,deck-.48,depth-.25)
-    w.box(socket,1.81,.53,1.07,seal)
-    signals.add(Profile.lens,Circuit.work,up(socket,-.28),socket,1.87,0xffe1ae,1.68)
+    // The portal carries the arm in two inclined legs with stays fanning
+    // out from the sheave head. A tie-back terminates at the ballast.
+    const foot=c.h(pier,s)
+    for(const x of [pier-4.4,pier+5.7]){
+      w.beam(at(x,foot+.46,z),at(pier,deck+1.19,z),1.63,paint)
+      w.beam(at(x,foot+.46,z),at(pier+(x-pier)*.77,foot+(deck-foot)*.25,z),1.75,oxide)
+    }
+    w.beam(at(pier,deck,z),at(tip,top,z),1.89,paint)
+    w.beam(at(pier+6.7,deck,z),at(tip,top,z),.91,steel)
+    for(let k=0;k<3;k++){
+      const x=left+1.23+11.7*k
+      const anchor=at(x,deck+1.27+2.44*(x-left)/(pier-left),z)
+      w.beam(at(tip,top-.44-k*1.18,z),anchor,.115,steel,true)
+      w.box(anchor,.86,.97,.74,amber)
+    }
+    w.beam(at(tip,top-.41,z),at(end,deck+4.32,z),.17,steel,true)
+    w.cable(at(tip,top-2.71,z),at(end,deck+4.32,z),1.53,.112)
   }
-  // The feed gallery continues out to a switch house on the sunward
-  // bank. At this sun angle the far span throws the shadow on the road.
-  const end=high?(s===72?64:74):right+4
-  if(high){
-    const start=right+3.9,bays=6,bay=(end-start)/bays
-    const base=c.h(end,s)
-    w.box(at(end,base-1.4),7.4,7.4,depth*2+3.2,oxide)
-    w.box(at(end,(base+deck)*.5),5.8,deck-base,depth*2+1.4,steel)
-    w.box(at(end,deck+2),7.4,6.2,depth*2+2.4,paint)
-    w.box(at(end,deck+1.81,depth+1.25),6.35,4.84,.29,seal)
-    for(let k=-5;k<=5;k++)w.box(at(end+k*.56,deck+1.81,depth+1.48),.24,4.45,.51,titanium)
-    for(const u of [-2,0,2]){
-      w.beam(at(end+u,deck+5),at(end+u,deck+7.79),.37,oxide,true)
-      for(let j=0;j<5;j++)w.box(at(end+u,deck+5.61+j*.39),1.24,.16,1.24,steel)
-    }
-    w.box(at((start+end)*.5,deck),end-start,.89,depth*2,oxide)
-    for(const sign of [-1,1]){
-      const z=sign*depth
-      w.box(at((start+end)*.5,deck,z),end-start,.89,.39,titanium)
-      w.box(at((start+end)*.5,deck+3.64,z),end-start,.41,.43,steel)
-      for(let j=0;j<bays;j++){
-        const x=start+bay*j,y=j%2?deck:deck+3.64
-        w.beam(at(x,y,z),at(x+bay,deck*2+3.64-y,z),.39,paint)
-      }
-      w.cable(at(right,top+1.82,z),at(end,deck+7.53,z),3.84,.121)
-    }
-  }else{
-    // Enclose the inverters on the low span. From underneath, the
-    // maintenance hatch and exposed conduits still read separately.
-    const cx=left+step*3.73,width=step*4.72
-    w.box(at(cx,deck+2.09),width,3.99,depth*2+1.81,oxide)
-    w.box(at(cx,deck+2.02,depth+.94),width-.67,3.33,.27,steel)
-    for(let i=0;i<4;i++){
-      const u=cx+(i-1.5)*step
-      w.box(at(u,deck+1.99,depth+1.11),step-.21,2.91,.19,i===3?amber:seal)
-      if(i===3){
-        for(const d of [-.72,0,.72])w.box(at(u+d,deck+2,depth+1.23),.33,2.15,.072,oxide,turn(0,0,-.29))
-      }else for(let k=0;k<6;k++)w.box(at(u,deck+1.05+.37*k,depth+1.28),step-.49,.16,.39,titanium,turn(.35,0))
-    }
-    w.box(at(cx,deck+4.04),width+.71,.34,depth*2+2.32,paint)
-    w.cable(at(cx+width*.5,deck+1.45,depth+1.04),at(right,deck+1.41,depth+1.04),2.68,.148)
+  w.box(at(pier,c.h(pier,s)-.74),14.1,6.76,9.77,oxide)
+  w.box(at(pier,c.h(pier,s)+2.16),14.42,.72,10.14,titanium)
+  w.box(at(tip,top),3.04,2.16,depth*2+1.68,oxide)
+  w.box(at(tip,top+.63),3.29,.74,depth*2+1.88,amber)
+  w.box(at(tip,top-3.69),2.11,.73,depth*2,steel)
+  alarm(tip,top+1.07,0)
+  // A parked hoist and independent reeving drums, entirely above the
+  // jump envelope. The load block is the lowest point over the road.
+  const trolley=12.8
+  w.box(at(trolley,deck),5.91,2.86,depth*2+1.19,paint)
+  w.box(at(trolley,deck,depth+.68),5.52,2.46,.19,oxide)
+  w.box(at(trolley-1.59,deck,depth+.84),1.73,2.25,.19,amber)
+  for(let j=0;j<7;j++)w.box(at(trolley+.84,deck-.86+j*.28,depth+.85),3.21,.126,.26,steel)
+  for(const x of [trolley-1.52,trolley+1.52]){
+    w.beam(at(x,deck-1.45,-2.3),at(x,deck-1.45,2.3),.57,seal,true)
+    for(const z of [-1.46,1.46])w.beam(at(x,deck-1.49,z),at(x,deck-3.64,z),.078,steel,true)
   }
-  for(const [y,d,r,col] of [[1.41,-.61,.65,steel],[2.6,.92,.46,oxide],[1.27,1.62,.29,amber]]){
-    w.beam(at(left-3,deck+y,d),at(end,deck+y,d),r,col,true)
-    for(let j=0;j<=count;j+=2){
-      const x=left+step*j
-      w.beam(at(x-.13,deck+y,d),at(x+.13,deck+y,d),r+.15,titanium,true)
-    }
+  w.box(at(trolley,deck-3.61),4.31,.54,3.36,oxide)
+  w.box(at(trolley,deck-3.56,1.72),4.38,.28,.14,amber)
+  w.cable(at(left,deck+.66,depth+.25),at(trolley-2.9,deck+.41,depth+.52),1.58,.092)
+  w.box(at(left,deck+.4),1.12,2.87,depth*2+.52,paint)
+  alarm(left,deck+1.81,.38)
+  // The switch house anchors the east stay. Its deep overhang casts
+  // across the track roughly twenty metres beyond the crossing.
+  const base=c.h(end,s)
+  w.box(at(end,base-1.4),9.4,7.4,depth*2+4.2,oxide)
+  w.box(at(end,(base+deck)*.5),6.83,deck-base,depth*2+2.7,steel)
+  w.box(at(end-3,deck+1.36),13.6,6.2,depth*2+4.4,paint)
+  w.box(at(end-3,deck+1.35,depth+2.22),12.27,4.98,.29,seal)
+  for(let k=-9;k<=9;k++)w.box(at(end-3+k*.61,deck+1.33,depth+2.46),.27,4.48,.51,titanium)
+  for(const u of [-2,0,2]){
+    w.beam(at(end+u,deck+4.46),at(end+u,deck+7.79),.37,oxide,true)
+    for(let j=0;j<5;j++)w.box(at(end+u,deck+5.61+j*.39),1.24,.16,1.24,steel)
   }
-  w.cable(at(left,deck+.51,depth+.53),at(right,deck+.51,depth+.53),1.08,.101)
-  w.cable(at(left,top+.46,-depth),at(right,top+.46,-depth),2.32,.14)
+  for(const {lens,aim,width} of lights){
+    const dir=aim.clone().sub(lens).normalize()
+    const q=new T.Quaternion().setFromUnitVectors(point(0,0,1),dir)
+    const back=lens.clone().addScaledVector(dir,-.37)
+    w.beam(up(lens,1.36),back,.28,steel)
+    w.box(back,1.69,.83,.59,seal,q)
+    w.box(lens,1.42,.55,.11,paint,q)
+    // The flare and faint shaft use the signal batch. The actual pool
+    // is evaluated once, against the normal of each receiving surface.
+    signals.add(Profile.lens,Circuit.work,lens,lens,3.26,0xe5f3ff,5.7)
+    signals.add(Profile.flood,Circuit.work,lens,aim,width,0xd0e6ff,.031)
+  }
   w.batch(s,840)
 }
 
-function impactSite(w:Works,c:Course){
+function impactSite(w:Works,c:Course,dish:T.Mesh){
   const rand=randomSequence(4875)
-  for(const [i,o] of buriedRim.entries()){
-    const base=c.h(o.x,o.s),sign=i%2?1:-1
-    const roll=sign*(.21+rand()*.88),q=turn(-.58-rand()*.52,rand()-.32,roll)
-    const pivot=point(o.x,base+.84+rand(),-o.s+o.r*.59)
-    const bent=(x:number,y:number,z:number)=>point(x,y,z).applyQuaternion(q).add(pivot)
-    // Fold a reflector petal across the break, exposing its inner face,
-    // a ripped basalt-stained flange and two longitudinal stiffeners.
-    const width=o.r*1.26,length=o.r*1.37
-    w.box(pivot,width,length,.24,i===1||i===6?amber:i%3?paint:steel,q)
+  const rim=(k:number,r:number)=>petal(k,r,-.27).applyMatrix4(dish.matrix)
+  const foot=(x:number,s:number,h:number)=>point(x,c.h(x,s)+h,-s)
+  // Follow the sheared radial members through the open bay, over the
+  // buckle and into the pile. Vary web pitch with the length of each run.
+  const rib=(from:T.Vector3,to:T.Vector3,offset:T.Vector3)=>{
+    const node=(t:number,side:number)=>from.clone().lerp(to,t).addScaledVector(offset,side)
+    const count=Math.ceil(from.distanceTo(to)/2.21)
+    w.beam(from,to,.39,paint)
+    w.beam(node(0,1),node(1,1),.29,steel)
+    for(let j=0;j<count;j++){
+      w.beam(node(j/count,j%2),node((j+1)/count,1-j%2),.158,titanium)
+      if(j%3===0)w.beam(node(j/count,0),node(j/count,1),.19,oxide)
+    }
+  }
+  const buckle=foot(17.8,778.6,8.36),heel=foot(24.3,768.2,.12)
+  const keel=point(1.72,-.88,.51)
+  rib(rim(22,22.3),buckle,keel)
+  rib(buckle,heel,keel)
+  rib(rim(23,19),foot(31.1,771.9,.63),point(-1.07,-.32,1.5))
+  rib(foot(18.9,770.4,.16),foot(34.9,774.3,4.13),point(.31,-1.22,1.16))
+  w.cable(buckle,rim(23,19),4.6,.13)
+  w.cable(buckle,foot(28.2,770,1.74),4.18,.105)
+  // Only the near end of the buried rim shed ceramic. Stacked petals
+  // fold around different crease lines, with one enamel perimeter cap.
+  for(const [x,s,h,width,length,pitch,yaw,roll,finish] of [
+    [19.3,772,2.73,4.91,6.64,-.44,.38,.67,paint],
+    [22.6,771,2.12,4.4,7.17,-1.22,-.39,.31,steel],
+    [25.8,770.2,3.38,5.32,7.81,-.81,.13,-.52,paint],
+    [26.1,768.4,1.24,5.37,3.42,-1.09,.37,-.33,amber],
+    [30.5,773,2.71,4.6,7.01,-.57,.82,-.64,titanium],
+    [34.9,774,1.18,4.8,5.18,-1.32,.72,-.24,oxide]
+  ]){
+    const pivot=foot(x,s,h),q=turn(pitch,yaw,roll)
+    const bent=(a:number,b:number,d:number)=>point(a,b,d).applyQuaternion(q).add(pivot)
+    w.box(pivot,width,length,.25,finish,q)
     for(const side of [-1,1]){
       w.box(bent(width*.43*side,0,.18),.18,length+.31,.16,oxide,q)
       w.box(bent(0,side*length*.5,0),width,.18,.38,titanium,q)
     }
-    const fold=turn(-.51*sign,0)
+    const fold=q.clone().multiply(turn(.72*Math.sign(roll),0))
     const hinge=bent(0,length*.5,0)
-    const bentQ=q.clone().multiply(fold)
-    w.box(point(0,.57,0).applyQuaternion(bentQ).add(hinge),width,1.14,.18,i%2?steel:titanium,bentQ)
-    if(i%2&&i+1<buriedRim.length){
-      const next=buriedRim[i+1]
-      const from=point(o.x-o.r*.83,base+4.57,-o.s+o.r*.45)
-      const to=point(next.x+next.r*.87,c.h(next.x,next.s)-.37,-next.s+next.r*.81)
-      const lower=point(.04,-1.28,1.28)
-      const node=(t:number,k:number)=>from.clone().lerp(to,t).addScaledVector(lower,k)
-      w.beam(from,to,.34,paint)
-      w.beam(node(0,1),node(1,1),.32,steel)
-      w.beam(node(.13,0),node(.13,1),.41,amber)
-      w.beam(node(0,1),node(.09,1).add(point(-1.5,-1.18,.71)),.19,titanium)
-      for(let j=0;j<7;j++)w.beam(node(j/7,j%2),node((j+1)/7,1-j%2),.17,j===3?amber:titanium)
-      w.cable(node(.05,1),node(.68,0),2.72,.084)
-    }
-    for(let j=0;j<7;j++){
-      const x=o.x+(rand()-.5)*o.r*2.4,s=o.s-rand()*o.r*1.72
-      w.box(point(x,c.h(x,s)+.045,-s),.23+rand()*1.9,.086,.27+.56*rand(),j===0?amber:j%2?oxide:titanium,turn(rand()-.5,rand()*4,rand()-.47))
-    }
+    w.box(point(0,.81,0).applyQuaternion(fold).add(hinge),width,1.62,.18,titanium,fold)
+  }
+  for(let j=0;j<42;j++){
+    const x=17+rand()*20,s=768+.27*(x-23)+rand()*4.1-rand()**2*6
+    if(separation(x,s)<8.6)continue
+    w.box(foot(x,s,.045),.23+rand()*1.9,.086,.27+.56*rand(),j%3?oxide:titanium,turn(rand()-.5,rand()*4,rand()-.47))
   }
   w.batch(DISH.s,570)
 }
 
-function infrastructure(scene:T.Scene,m:Landscape,atlas:SunAtlas,signals:Signals,objects:Fixture[]){
+function infrastructure(scene:T.Scene,m:Landscape,atlas:SunAtlas,signals:Signals,objects:Fixture[],dish:T.Mesh,gate:T.Vector3){
   const w=new Works(scene,m,atlas,objects),c=m.course
-  // The shadow of each inclined wing travels west and down-course.
-  // Leave daylight over the fork and jump before the last collector yard.
-  collectors(w,c,[20,39],1)
-  collectors(w,c,[21,39,57],-1)
-  collectors(w,c,[14,31],1,true)
-  w.batch(32,390)
-  collectors(w,c,[84,115,138],1)
-  collectors(w,c,[84,101,120,137],-1)
-  collectors(w,c,[85,107,130],1,true)
-  w.batch(110,390)
-  collectors(w,c,[266,289,305],1)
-  collectors(w,c,[285,302],-1)
-  w.batch(285,440)
-  bridge(w,c,signals,72,true)
-  bridge(w,c,signals,155,false)
-  bridge(w,c,signals,318,true)
-  impactSite(w,c)
+  collectors(w,c)
+  bridge(w,c,signals)
+  impactSite(w,c,dish)
+  // The checkpoint lost its west bay. Cap the exposed feeds, support
+  // the remaining sign from the east, and step the old west footing
+  // down into the bank at the existing collision column.
+  const at=(dx:number,dy:number,dz=0)=>gate.clone().add(point(dx,dy,dz))
+  for(const z of [-1.36,1.36]){
+    w.beam(at(20,2.82,z),at(10.8,9.19,z),.59,steel)
+    w.beam(at(16.6,5.19,z),at(16.6,9.19,z),.39,oxide)
+  }
+  w.box(at(lastBay,10.87),.6,4.06,3.31,steel)
+  w.box(at(lastBay,11.11,1.7),.65,2.47,.14,amber)
+  w.beam(at(lastBay,9.19,1.14),at(lastBay,7.86,1.14),.17,oxide)
+  const pad=c.h(gate.x-20,-gate.z)-gate.y
+  w.box(at(-20,pad-.89),3.28,4.8,3.76,oxide)
+  w.box(at(-20,pad+1.46),3.54,.39,3.89,steel)
+  for(const z of [-1.36,1.36]){
+    w.box(at(-20,pad+2.32,z),.73,1.61,.68,paint)
+    w.box(at(-20,pad+2.6,z),.81,.41,.75,amber)
+  }
+  w.batch(-gate.z,650)
+  // At the disused approach crossing only the two abutments remain.
+  // The footings follow the original fixed collision columns at ±20 m.
+  const approach=spans[0]
+  for(const side of [-1,1]){
+    const x=line(approach)+20*side
+    const foot=point(x,c.h(x,approach),-approach)
+    w.box(foot,3.3,3.72,3.75,oxide)
+    w.box(up(foot,1.82),3.42,.46,3.85,steel)
+    const height=side>0?8.69:10.23
+    for(const z of [-1.31,1.31]){
+      const root=foot.clone().add(point(0,0,z))
+      w.box(up(root,height*.5),1.4,height,.82,paint)
+      w.box(up(root,height-.45),1.53,.53,.93,amber)
+      w.beam(up(root,3),up(foot,height-1.23),.35,steel)
+    }
+    w.box(up(foot,height),3.12,.49,3.81,steel)
+    const lamp=up(foot,height+.41)
+    signals.add(Profile.lens,Circuit.alarm,lamp,lamp,2.6,0xff6b24,2.32,side*.4)
+    const at=(u:number,h:number,d:number)=>foot.clone().add(point(u,h,d))
+    if(side<0){
+      // The access ladder still reaches a short, torn-off rail seat.
+      for(const u of [-.52,.52])w.beam(at(u,2.01,1.87),at(u,height+.92,1.87),.096,steel)
+      for(let h=2.19;h<height+.46;h+=.45)w.beam(at(-.52,h,1.87),at(.52,h,1.87),.083,oxide)
+      w.beam(at(-1.18,height+.45,.61),at(3.37,height-.06,.61),.48,steel)
+      w.beam(at(.21,height-2.52,.61),at(2.4,height,.61),.32,oxide)
+      w.cable(at(3.21,height,.61),at(.47,4.52,1.42),2.65,.107)
+    }else{
+      // On the opposite bank a disconnected feeder hangs down the pier.
+      w.box(at(0,4.21,1.33),2.58,4.28,1.16,seal)
+      for(let j=0;j<6;j++)w.box(at(0,3.78+j*.42,1.94),2.32,.23,.32,steel)
+      for(const u of [-1.24,1.24])w.cable(at(u,height,1.64),at(-u,6.35,1.53),1.97,.112)
+    }
+  }
+  w.batch(approach,390)
   // Small survey parties occupy individual shoulders. Each tripod foot
   // is pinned to the local slope, even in the uneven cover by the fork.
-  let start=32
-  for(const [s,side,kind] of [[32,-1,1],[65,1,0],[94,-1,2],[137,1,1],[179,-1,0],[238,1,2],[264,-1,1],
-    [291,1,0],[335,-1,2],[378,1,1],[491,-1,0],[564,1,1],[642,-1,2],[907,1,1],[986,-1,0],[1056,1,2],[1195,-1,1]]){
+  let start=137
+  for(const [s,side,kind] of [[137,1,1],[238,1,2],[264,-1,1],
+    [335,-1,2],[378,1,1],[491,-1,0],[564,1,1],[642,-1,2],[907,1,1],[986,-1,0],[1056,1,2],[1195,-1,1]]){
     if(s-start>157){w.batch(start+78,265);start=s}
     const x=verge(s,side,8.91)
     if(separation(x,s)<8)continue
@@ -1017,11 +1102,10 @@ export class SetDressing {
       return sprite
     }
     const signals=this.signals,harness=new Harness()
-    infrastructure(scene,m,atlas,signals,this.objects)
-    const mastScale=1.93
-    const relay=place('Tower',-42,458,.56,1.36,-.64)
-    relay.scale.y=mastScale;relay.updateMatrix()
-    const tower=relay.position
+    // Set the mast back on the west bench. Its tip passes below Earth's
+    // limb, leaving the entire silhouette separate from the transfer arm.
+    const mastScale=1.48
+    const tower=place('Tower',-146,432,.56,mastScale,-.64).position
     this.gate=new T.Vector3(GATE_X,c.h(GATE_X,GOAL)+2.2,-GOAL)
     this.mast=up(tower,37.88*mastScale)
     this.headlamp=light(this.mast,0xff3e22,12)
@@ -1044,20 +1128,23 @@ export class SetDressing {
           const point=new T.Vector3(.86*u,5.49,2.711).applyMatrix4(p.matrix)
           this.restored.push(light(point,0x66e8ff,4.31))
         }
-        for(let i=0;i<3;i++)place('Solar',GATE_X+(26+11*i)*a,station+50+i*1.8,-.3,1.07,-.24)
       }
     }
-    for (const s of spans){
-      const x=line(s)
-      const bridge=place('Gantry',x,s,0,1,Math.max(0,Math.min(3,Math.max(c.h(x-20,s),c.h(x+20,s))-c.h(x,s)-1)))
-      harness.gantry(bridge.position)
-      for(const dx of [-17,-10,10,17]){
-        const lens=bridge.position.clone().add(new T.Vector3(dx,8.91,1.63))
-        const tx=x+dx*.58,ts=s-(Math.abs(dx)===10?10:5)
-        signals.flood(lens,new T.Vector3(tx,c.h(tx,ts),-ts),4.51)
-      }
+    // The marked Dish Crater checkpoint still spans the road. Keep
+    // its sign, hanging lines and lamps clear of the low racing line.
+    const s=spans[1],x=line(s)
+    const base=Math.max(c.h(x-20,s),c.h(x+20,s))+.57
+    const checkpoint=place('Gantry',x,s,0,1,base-c.h(x,s))
+    checkpoint.geometry=checkpointArm(checkpoint.geometry)
+    harness.gantry(checkpoint.position)
+    for(const dx of [-10,10,17]){
+      const lens=checkpoint.position.clone().add(new T.Vector3(dx,8.91,1.63))
+      const tx=x+dx*.58,ts=s-(Math.abs(dx)===10?10:5)
+      signals.flood(lens,new T.Vector3(tx,c.h(tx,ts),-ts),4.51)
     }
     const dish=place('Dish',DISH.x,DISH.s,.42,1,-.68)
+    dish.geometry=reflectorSkin(dish.geometry)
+    infrastructure(scene,m,atlas,signals,this.objects,dish,checkpoint.position)
     harness.dish(dish,signals)
     dish.material=signals.reflector(kitMaterial(),c)
     this.harness=harness.build(scene,signals.time)
@@ -1238,7 +1325,7 @@ export class SetDressing {
       entry.mesh.castShadow=dist<38**2
     }
     this.headlamp.material.opacity=.23+.76*Math.pow(.5+.5*Math.cos(5.64*t),5)
-    this.headlamp.scale.setScalar(clamp(Math.abs(460-s)*.045,3.,22))
+    this.headlamp.scale.setScalar(clamp(Math.abs(this.mast.z+s)*.045,3.,22))
     this.terminal.scale.setScalar(clamp(Math.abs(1304-s)*.043,3.,26))
     this.terminal.material.opacity=.23+.76*Math.pow(.5+.5*Math.cos(5.64*t+2),5)
     for(const l of this.lights)l.material.opacity=.95
