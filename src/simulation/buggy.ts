@@ -6,7 +6,7 @@ export const RADIUS=.54, AXLE=1.38, TRACK=1.065, RIDE=.842
 export const MASS=680
 const DROOP=.122, SQUASH=.215, HUB=RADIUS-RIDE
 const offset=new Vector3(),point=new Vector3(),spin=new Vector3(),lateral=new Vector3(),forward=new Vector3()
-export interface Drive { throttle:number; steer:number; brake:boolean; digital?:boolean }
+export interface Drive { throttle:number; steer:number; brake:boolean; digital?:boolean; boost?:boolean }
 export class Corner {
   center = new Vector3()
   y=HUB; angle=0; rotation=0; slip=0; load=0; touching=true
@@ -22,6 +22,10 @@ export class Buggy {
   readonly body:RAPIER.RigidBody
   speed=0; drift=0; heading=0; yaw=0; steer=0; ground=4; air=0; lastFlight=0
   compression=0; shock=0; rolled=0; landing=0; travel=0; longest=0; floatStart=0; jumpDistance=0
+  boostCharge=.5; boosting=false; boostSurge=0
+  ignited=false; cleanLanding=false
+  private touchdown=0
+  private depleted=false
   active=true
   private takeoffX=0
   // The crater has grip everywhere. The run still loses speed in loose shoulders.
@@ -49,6 +53,8 @@ export class Buggy {
     this.body.setAngvel(COG,true)
     this.body.resetForces(true); this.body.resetTorques(true)
     this.ground=4
+    this.boostCharge=.5;this.boostSurge=this.touchdown=0
+    this.boosting=this.ignited=this.cleanLanding=this.depleted=false
     this.yaw=this.steer=this.compression=this.shock=this.air=this.lastFlight=this.rolled=0
     this.takeoffX=x
     this.travel=this.longest=this.floatStart=this.jumpDistance=this.landing=0
@@ -56,6 +62,7 @@ export class Buggy {
     this.sync(0)
   }
   hide(){this.active=false;this.body.setEnabled(false)}
+  recharge(amount:number){this.boostCharge=clamp(this.boostCharge+amount)}
   sync(dt=STEP) {
     this.vel.copy(this.body.linvel()); this.pos.copy(this.body.translation());this.q.copy(this.body.rotation())
     this.up.set(0,1,0).applyQuaternion(this.q)
@@ -81,7 +88,7 @@ export class Buggy {
     const {body,course,vel,heading,speed,drift}=this
     const w=body.angvel(),dt=STEP, v=Math.abs(speed)
     const massStep=MASS*dt
-    const {throttle,steer,brake}=drive
+    const {steer,brake}=drive
     this.steer=damp(this.steer,steer, Math.abs(steer)<.05?10:7.2,dt)
     const lock=.49/(1+v*.20)
     // A digital key has no half-lock. Let a quick tap make a small correction
@@ -128,6 +135,31 @@ export class Buggy {
       }
       this.air=0
     }
+    // Touchdown starts at the first tyre. On the uneven landing ramps the
+    // other three can take up to a fifth of a second to settle.
+    if(!contacts||this.up.y<=.92)this.touchdown=0
+    else if(this.landing&&this.lastFlight>.65)this.touchdown=.2
+    this.cleanLanding=this.touchdown>0&&contacts===4
+    this.touchdown=this.cleanLanding?0:Math.max(0,this.touchdown-dt)
+    if(this.cleanLanding)this.recharge(.30)
+    if(this.air>.25&&this.up.y>.92)this.recharge(.1*dt)
+    if(contacts&&this.up.y>.92&&Math.abs(drift)>2.2)this.recharge(.085*dt)
+
+    // Gate the motor on *this step's* contact patches. No stale ground flag
+    // can spend charge or give the rover thrust over the lip of a jump.
+    // A held button shouldn't chatter on every fraction of a percent earned
+    // in a slide. A fresh press can always spend anything above the cutoff.
+    if(!drive.boost||this.boostCharge>=.10)this.depleted=false
+    const boost=!!drive.boost&&!this.depleted&&contacts>0&&this.boostCharge>.05&&!brake&&drive.throttle>=0&&speed>=-.2
+    this.ignited=boost&&!this.boosting
+    this.boosting=boost
+    this.boostSurge=this.cleanLanding||this.ignited?1:Math.max(0,this.boostSurge-dt/.48)
+    const throttle=boost?1:drive.throttle
+    if(boost){
+      this.recharge(-.15*dt)
+      this.depleted=this.boostCharge<=.05
+      maxSpeed+=5.8*motor
+    }
     const grip=(contacts/4)*clamp(.72+load*.18,.72,1.12)
     forward.set(Math.sin(heading),0,-Math.cos(heading))
     lateral.set(Math.cos(heading),0,Math.sin(heading))
@@ -136,16 +168,26 @@ export class Buggy {
     let push=throttle>0 ? (speed<-.2?8.5:clamp((maxSpeed-speed)*1.85,-7,5.9)) :
       throttle<0 ? (speed>0?-9:Math.max(-3.5,(-5-speed)*3)) : -clamp(speed*4,-1.55,1.55)
     if(throttle>0&&speed>=0&&push>0)push*=motor
+    if(boost&&push>0){
+      push*=1.35
+      // Cash the landing kick through the tyres only on a powered landing.
+      // Respect both the carrier's speed limit and any temporary motor drag.
+      if(this.cleanLanding)push+=clamp(maxSpeed-speed,0,1.15*motor)/(dt*grip)
+    }
     if(brake) push=-clamp(speed*5,-11,11)
     const rough=this.arena?0:smooth(4.7,12.5,separation(this.x,this.s))
     push-=rough*clamp(speed*.57,-3,8.3)
     // At walking speed the front and rear motors can counter-rotate. At
     // speed, lock eases out and sustained cornering deliberately leaves slip.
+    const turnLimit=boost?.75:.59
     const turnRate=this.arena?
       this.steer*progressive*(speed<-.48?-1:1)*(brake?1.48:1.73-.99*smooth(1,17,v)) :
-      clamp(speed*Math.tan(angle)/(AXLE*1.88),-.59,.59)
+      clamp(speed*Math.tan(angle)/(AXLE*1.88),-turnLimit,turnLimit)
     const sideLimit=this.arena?(brake?4.6:11.9):brake?2.4:this.s>429?8.85-rough*1.3:6.2-rough*1.3
-    const bite=clamp(-drift*(brake?1.5:4.8),-sideLimit,sideLimit)
+    // Extra lateral grip grows with speed to keep the bend beyond the dish
+    // driveable at full power. The arena already has its own high-grip tyres.
+    const traction=boost?1.24+(this.arena?0:.56*smooth(16.7,22.3,v)):1
+    const bite=clamp(-drift*(brake?1.5:4.8),-sideLimit,sideLimit)*traction
     const impulse=forward.multiplyScalar(push).addScaledVector(lateral,bite).multiplyScalar(massStep*grip)
     if(contacts) {
       point.copy(this.pos);point.y-=.12

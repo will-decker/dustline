@@ -1,13 +1,32 @@
 import type {Encounter,Signal} from './simulation/encounter'
 import {type Sample, sample, present,unpackEvents} from './simulation/frame'
-import {clamp} from './simulation/course'
+import {clamp,CRATER} from './simulation/course'
 import {plan,filmTime,type Angle} from './director'
 import type {Effects} from './render/traces'
 
 export const SECONDS=6
 const ROLL=4.16,LEAD=.64
+// Skills belong to the local replay. Keep the shared room packet unchanged.
+function telemetry(g:Encounter){
+  return {
+    motor:{boostCharge:g.boostCharge,boosting:g.boosting,boostSurge:g.boostSurge},
+    skills:{...g.skills[0].snapshot(),hitstop:g.hitstop,cleanLandFlash:g.cleanLandFlash,nearMissFlash:g.nearMissFlash}
+  }
+}
+type Recorded=Sample&{telemetry?:ReturnType<typeof telemetry>}
+function capture(g:Encounter,events:Signal[]):Recorded{
+  return {...sample(g,0,events),telemetry:telemetry(g)}
+}
+function show(g:Encounter,lo:Recorded,hi?:Recorded,t=lo.t){
+  present(g,lo,hi,t)
+  const state=(hi&&t>=hi.t?hi:lo).telemetry
+  if(state){
+    Object.assign(g.player,state.motor)
+    Object.assign(g.skills[0],state.skills)
+  }
+}
 export interface Take {
-  frames:Sample[]
+  frames:Recorded[]
   start:number
   end:number
   heading:number
@@ -19,19 +38,21 @@ export interface Take {
 }
 interface Moment{at:number;score:number;action:string;focus:number}
 export class Recorder {
-  private live:Sample[]=[]
-  private kept:Sample[]=[]
+  private live:Recorded[]=[]
+  private kept:Recorded[]=[]
   private pending:Signal[]=[]
   private selected?:Moment
   private last=-1
+  private rivalDropped=false
   reset(){
     this.live=[];this.kept=[];this.pending=[];this.selected=undefined;this.last=-1
+    this.rivalDropped=false
   }
   record(g:Encounter){
     this.pending.push(...g.signals)
     if(g.elapsed-this.last<1/60-.00005&&g.state==='running')return
     this.last=g.elapsed
-    const frame=sample(g,0,this.pending)
+    const frame=capture(g,this.pending)
     this.pending=[]
     this.live.push(frame)
     while(this.live.length>2&&frame.t-this.live[0].t>ROLL+LEAD+.16)this.live.shift()
@@ -43,18 +64,44 @@ export class Recorder {
       this.selected={at,score,action,focus}
       this.kept=this.live.slice()
     }
-    for(const [cue,power=0,actor] of frame.events){
+    const chain=clamp(g.combo-1,0,5)
+    for(const [cue,power=0,actor,point] of frame.events){
       if(cue==='stagger'){
         const midair=power>1
-        const quality=(close?2.5:0)+Math.min(1.6,p.air)+(g.sector===1?2:0)-(distance<4.5?4:0)
-        choose((midair?30:14)+quality,midair?'Air hit':'Pulse hit',g.elapsed,1)
+        const height=clamp(p.pos.y-g.course.h(p.x,p.s)-1,0,3)
+        const dish=Math.abs(p.s-CRATER)<32&&height>1
+        const quality=(close?2.5:0)+height+Math.min(1.6,p.air)+(dish?5:0)-(distance<4.5?4:0)
+        choose((midair?40+chain*1.5:14)+quality,midair?'Air hit':'Pulse hit',g.elapsed,1)
       }
-      if(cue==='drop'&&power===1)choose(close?32:26,'Turnover',g.elapsed,1)
-      if(cue==='steal'&&!power)choose(close?21:9,'Pickup',g.elapsed,close?.8:0)
-      if(cue==='point'&&!power)choose(close?20:10,'Delivery',g.elapsed-.55,close?.6:0)
+      if(cue==='drop'){
+        this.rivalDropped=power===1
+        if(this.rivalDropped)choose(close?38:31,'Turnover',g.elapsed,1)
+      }
+      if(cue==='steal'){
+        if(!power)choose(this.rivalDropped?41+chain:close?22:10,this.rivalDropped?'Steal':'Pickup',g.elapsed,close?.8:0)
+        this.rivalDropped=false
+      }
+      if(cue==='point'&&!power)choose((close?40:29)+chain,'Delivery',g.elapsed-.45,close?.6:0)
+      if(cue==='near_miss'&&!actor&&point){
+        // The cue waits for a clean exit. Rewind to the closest approach.
+        let nearest=Infinity,at=g.elapsed
+        for(let j=this.live.length-1;j>=0;j--){
+          const f=this.live[j],a=f.actor[0]
+          const d=(a[0]-point[0])**2+(a[1]-point[1])**2+(a[2]-point[2])**2
+          if(d<nearest){nearest=d;at=f.t}
+        }
+        choose(23+clamp(power-12,0,11)+chain*.5,'Near miss',at,close?.8:0)
+      }
       if(cue==='land'&&!actor&&p.lastFlight>.42&&p.jumpDistance>6){
-        const quality=Math.min(p.jumpDistance*.16,9)+(g.sector===1?2.4:0)+(close?1.7:0)
-        choose(9+quality,'Lunar jump',g.elapsed-p.lastFlight*.48,close?.41:0)
+        let height=-Infinity,apex=g.elapsed-p.lastFlight*.5
+        for(let j=this.live.length-1;j>=0;j--){
+          const f=this.live[j],a=f.actor[0]
+          if(f.t<g.elapsed-p.lastFlight)break
+          const clear=a[1]-g.course.h(a[0],-a[2])
+          if(!a[11]&&clear>height){height=clear;apex=f.t}
+        }
+        const quality=Math.min(p.jumpDistance*.16,10)+(g.sector===1?3:0)+(close?1.7:0)
+        choose((p.jumpDistance>40?23:9)+quality,'Lunar jump',apex,close?.41:0)
       }
     }
     if(r.active&&!g.hidden&&distance<15&&p.speed>5)choose(4,'Close pass',g.elapsed,.8)
@@ -76,12 +123,12 @@ export class Recorder {
 export class Playback {
   elapsed=0
   private index=0
-  private original:Sample
+  private original:Recorded
   private last=0
   private location=0
   readonly angle:Angle
   constructor(private game:Encounter,readonly take:Take,private effects:Effects){
-    this.original=sample(game,0,[])
+    this.original=capture(game,[])
     this.angle={heading:take.heading,progress:0,offset:take.offset,forward:take.forward,focus:take.focus,action:take.action}
     effects.clear()
     this.location=take.frames[0].t
@@ -110,7 +157,7 @@ export class Playback {
     while(this.location<=target+.000001){
       while(this.index<frames.length-1&&frames[this.index+1].t<=this.location)this.index++
       const f=frames[this.index]
-      present(g,f,frames[this.index+1],this.location)
+      show(g,f,frames[this.index+1],this.location)
       while(this.last<=this.index){
         for(const s of unpackEvents(frames[this.last++])){
           effects.event(s,g)
@@ -123,10 +170,10 @@ export class Playback {
       this.location+=1/120
     }
     while(this.index<frames.length-1&&frames[this.index+1].t<=target)this.index++
-    present(g,frames[this.index],frames[this.index+1],target)
+    show(g,frames[this.index],frames[this.index+1],target)
     return sounds
   }
-  restore(){present(this.game,this.original);this.effects.clear()}
+  restore(){show(this.game,this.original);this.effects.clear()}
 }
 
 // The clip comes directly from the graded WebGL canvas, before the UI

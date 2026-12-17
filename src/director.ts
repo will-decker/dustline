@@ -1,4 +1,4 @@
-import {clamp,mix,smooth} from './simulation/course'
+import {clamp,DISH,mix,smooth} from './simulation/course'
 import type {Sample} from './simulation/frame'
 
 export interface Angle {
@@ -14,27 +14,40 @@ export interface Angle {
 // Select the side of each tracking shot from the recorded encounter. A
 // crossing duel may have two vehicles closing at over 30 m/s. A chase has
 // almost no relative velocity. Neither should put the rival over the driver.
-export const CUT=.708
+export const CUT=.746
 export function bearing(offset:number,progress:number,front:boolean){
   const sign=Math.sign(offset)||1
-  return front?offset+sign*(.197-.43*smooth(CUT,1,progress)):
-    offset+sign*.444*(smooth(.025,.801,progress)-.657)
+  // Keep the selected azimuth exact at the peak, including in photo mode.
+  return front?offset+sign*(.26-.56*smooth(CUT,1,progress)):
+    offset+sign*.72*(smooth(0,CUT,progress)-smooth(0,CUT,.5))
 }
-export const filmTime=(start:number,end:number,u:number)=>mix(start,end,u+.47*Math.sin(2*Math.PI*u)/(2*Math.PI))
+// Integrate a smooth speed ramp. The derivative stays positive, so event
+// playback and frame-by-frame scrubbing never run backwards at impact.
+export function filmTime(start:number,end:number,u:number){
+  if(u<=0)return start
+  if(u>=1)return end
+  const phase=2*Math.PI*u
+  return mix(start,end,u+(.81*Math.sin(phase)+.035*Math.sin(2*phase))/(2*Math.PI))
+}
 export function plan(frames:Sample[],start:number,end:number,at:number,focus:number){
   const near=frames.reduce((a,b)=>Math.abs(a.t-at)<Math.abs(b.t-at)?a:b)
   const [p,r]=near.actor
   const speed=Math.hypot(p[7],p[9])
   const heading=speed>2?Math.atan2(p[7],-p[9]):Math.atan2(-2*(p[3]*p[5]+p[4]*p[6]),1-2*(p[3]**2+p[4]**2))
   const close=Math.hypot(r[0]-p[0],r[2]-p[2])
+  // In flight leave room for a landmark on the far third of the frame.
+  // The Earth disc's world direction matches the sky in render/terrain.
+  const dish=Math.hypot(DISH.x-p[0],DISH.s+p[2])<112
+  const landmark=dish?Math.atan2(DISH.x-p[0],DISH.s+p[2]):Math.atan2(-.299,1)
+  const airborne=p[11]===0
   const path:{x:number,z:number,u:number,dist:number,importance:number}[]=[]
-  for(let i=0,j=0;i<=36;i++){
-    const u=i/36,t=filmTime(start,end,u)
+  for(let i=0,j=0;i<=60;i++){
+    const u=i/60,t=filmTime(start,end,u)
     while(j+1<frames.length&&frames[j+1].t<=t)j++
     const [a,b]=frames[j].actor
     if(!b[10])continue
     const x=b[0]-a[0],z=b[2]-a[2]
-    path.push({x,z,u,dist:Math.hypot(x,z),importance:1+4*Math.exp(-((t-at)**2)/.21)})
+    path.push({x,z,u,dist:Math.hypot(x,z),importance:1+6*Math.exp(-((t-at)**2)/.16)})
   }
   const choose=(front:boolean)=>{
     let best=-Infinity,azimuth=0
@@ -70,6 +83,11 @@ export function plan(frames:Sample[],start:number,end:number,at:number,focus:num
           weight+=importance
         }
         quality=quality/Math.max(1,weight)+light*(front?.48:.18)-.26*(Math.abs(offset)-base)**2
+        if(!front&&airborne){
+          const separation=Math.acos(clamp(Math.cos(angle-landmark),-1,1))
+          const miss=Math.abs(separation-(dish?.19:.245))
+          quality+=(dish?1.32:.81)*(1-smooth(.035,.38,miss))
+        }
         if(quality>best){best=quality;azimuth=offset}
       }
     }
