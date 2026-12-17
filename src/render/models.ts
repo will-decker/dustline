@@ -14,8 +14,8 @@ export async function model(name:string) {
 }
 // Each assembly shares a single material. Drive its finish from the same
 // recorded suspension and travel data in live play, replays and stills.
-type FinishState={mechanics:T.Vector3,weather:T.Vector3,posture:T.Vector3}
-const systems=new WeakMap<T.Material|Buggy,FinishState>()
+type FinishState={mechanics:T.Vector3,weather:T.Vector3,posture:T.Vector3,lights:T.Vector4}
+const systems=new WeakMap<T.Material,FinishState>()
 
 // The upper suit shares the Body draw with the chassis. Use the same
 // shoulder weights for the colour pass and the sun's depth pass.
@@ -68,6 +68,10 @@ const chassisFinish=`
       float traps=max(axleDust,max(returnLip*(.31+.69*underside),undertray*(.34+.66*underside)));
       traps=max(traps,bolt*(.24+.76*recess)*(1.-bevel));
       coat+=(.43*traps+guard*(.081+.14*max(0.,N.y)))*(.48+.52*systems.x)*fines;
+      // Powder lodges just inside the clamp and under the rolled edge.
+      // Leave the raised fasteners, stencil faces and wiped surfaces clean.
+      float joint=max(latch,max(pocket,returnLip))*recess*(1.-bevel);
+      coat+=joint*(.12+.13*systems.x)*fines*(1.-bolt);
       coat*=mix(1.,.38,webbing);
       coat*=mix(1.,.59,paint);
       coat*=mix(1.,.22,float(tag>5.));
@@ -90,6 +94,9 @@ const chassisFinish=`
       float stress=.37+.39*arch+.57*contact+.52*rim+.63*pocket;
       chipped=clamp(chip*stress+rim*.49*max(0.,.8-grime),0.,1.)*exposed;
       polished=max(polished*.57,clamp(.36*bolt+.28*contact+.49*rim+.72*scuff*abrasion,0.,1.)*exposed);
+      float rub=max(latch,arch*max(0.,-N.z))*exposed*(.31+.69*bevel);
+      polished=max(polished,rub*(.43+.57*scuff));
+      brushedUV=mix(brushedUV,toolUV,rub);
       polished*=.51+.49*ao;
       brushed=max(brushed,chipped);
       coat*=1.-.82*max(polished,chipped);
@@ -144,7 +151,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
   // One draw per rigid assembly. Surface channels come from the Blender bake.
   const mat=new T.MeshPhysicalMaterial({vertexColors:true,anisotropy:.48})
   const vehicle=rival||!!charge
-  const state={mechanics:new T.Vector3(),weather:new T.Vector3(),posture:new T.Vector3()}
+  const state={mechanics:new T.Vector3(),weather:new T.Vector3(),posture:new T.Vector3(),lights:new T.Vector4(0,0,0,0)}
   systems.set(mat,state)
   mat.customProgramCacheKey=()=> (rival?'oxide':charge?'meridian':'porcelain')+(atlas?'-sun':'')
   mat.onBeforeCompile=(shader)=>{
@@ -158,6 +165,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
     shader.uniforms.systems={value:state.mechanics}
     shader.uniforms.weather={value:state.weather}
     shader.uniforms.posture={value:state.posture}
+    if(vehicle)shader.uniforms[rival?'circuits':'panelLight']={value:state.lights}
     shader.uniforms.solar={value:SUN}
     shader.vertexShader=`attribute vec4 _surface;
     ${vehicle?rigInputs+'varying float axleDust;':''}
@@ -182,7 +190,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       uniform vec4 boom;
       uniform sampler2D soil;
       uniform float charge, online, drive;
-      ${vehicle?'varying float axleDust;':''}
+      ${vehicle?'varying float axleDust; uniform vec4 '+(rival?'circuits;':'panelLight;'):''}
       varying vec4 finish;
       varying vec3 surfacePos, surfN, globalPos, brushAxis;
     `+shader.fragmentShader.replace('#include <color_fragment>',`
@@ -288,17 +296,26 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       diffuseColor.rgb*=mix(.506+.35*grime+.45*dx,1.,gold*.92);
       diffuseColor.rgb*=.78+.22*ao;
       ${rival?`
-      // Exhaust from the two blanket boxes stains the adjacent fairings
-      // and travels aft in irregular bands. Do not dirty the optical markers.
+      // The first short burns a crescent around the converter. Carbon
+      // then streaks aft across the near fender, beyond the foil clips.
+      // All patterns are in assembly space, including during a replay.
+      float damage=weather.y;
+      float nearBank=step(0.,pn.x*circuits.w);
       float exhaust=1.-smoothstep(.118,.448,abs(x-.476));
       exhaust*=smoothstep(.24,.706,pn.z)*(1.-smoothstep(.059,.626,abs(pn.y-1.223)));
       float spill=smoothstep(.88,1.71,pn.z)*(1.-smoothstep(.07,.37,abs(pn.y-1.254)));
-      spill*=1.-smoothstep(.62,1.24,x);
+      spill*=1.-smoothstep(.97,1.33,x);
       float plume=texture2D(soil,vec2(pn.x+pn.y*.148+pn.z*.04,pn.z+pn.y*.81)*vec2(.68,.17)).r;
       float trail=clamp(.46+1.65*(.59-plume)+1.32*(dust-grime),.08,1.);
-      float damage=weather.y;
-      soot=min(.83,damage*max(exhaust,spill*.67)*(.26+.93*trail))*float(tag<2.)*(1.-.61*foil);
-      diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.012,.01,.009),soot);
+      float bank=mix(.14+.51*damage,1.,nearBank);
+      vec3 offset=(pn-vec3(sign(circuits.w)*.26,.797,2.047))*vec3(1.66,1.94,1.61);
+      float burn=length(offset)+.28*(grime-dx)+.17*(plume-.54);
+      float charred=1.-smoothstep(.16,.54+.53*damage,burn);
+      float streaks=smoothstep(.27,.68,.52+1.53*(.59-wear)+.74*(dx-dust));
+      float stain=max(exhaust,spill)*bank*(.44+.46*trail+.68*streaks);
+      soot=min(.976,damage*max(charred*1.68,stain))*float(tag<2.)*(1.-.42*foil);
+      diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.012,.009,.008)*(.63+.75*grime),soot);
+      float lensPower=1.;
       `:''}
       totalEmissiveRadiance=vColor.rgb*finish.b*7.9*drive*step(5.5,tag);
       if(finish.b>.195&&finish.b<.218){
@@ -313,9 +330,18 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
         totalEmissiveRadiance=lit*(charge>20.?vec3(.39,2.98,2.63):vec3(4.3,.14,.037));
       }
       ${rival?`
-      // Hermes has twin exchangers behind the folded blankets, a bank of
-      // nine rear radiator vanes, and louvres on each side. Drive already
-      // encodes the stun waveform, shared with the existing warning lamps.
+      // Hermes has separate left/right fused banks. The roof beacon is
+      // on the emergency bus and survives a dead headlamp / tail cluster.
+      // Match only the exported red optics (100) and work lights (182).
+      if(damage>0.&&(tag==100.||tag==182.)){
+        bool beacon=pn.y>2.;
+        lensPower=beacon?circuits.z:mix(circuits.y,circuits.x,nearBank);
+        diffuseColor.rgb*=mix(.009,1.,min(1.,lensPower));
+        totalEmissiveRadiance=vColor.rgb*finish.b*7.9*lensPower;
+        if(beacon)totalEmissiveRadiance+=vec3(1.8,.27,.017)*circuits.z;
+      }
+      // Twin exchangers, nine rear vanes and the side louvres still
+      // flash over in phase with the discharge during a stun.
       if(damage>0.||drive<.5){
         float pulse=clamp((drive-.021)/.32,0.,1.);
         bool rear=abs(finish.r-.65)<.01&&pn.z>1.932&&x<.326&&abs(pn.y-.787)<.116;
@@ -366,6 +392,7 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       `}
       roughnessFactor=mix(roughnessFactor,.191+.104*grime,foil);
       roughnessFactor=mix(roughnessFactor,.93,soot);
+      ${rival?'roughnessFactor=mix(.84,roughnessFactor,min(1.,lensPower));':''}
       roughnessFactor=tag==4.?.057+grime*.023:clamp(roughnessFactor,.118,1.);
     `).replace('#include <normal_fragment_maps>',`
       #include <normal_fragment_maps>
@@ -396,19 +423,51 @@ export function hardware(powder:T.Texture,rival=false,charge?:{value:number},onl
       float earth=max(0.,dot(worldN,normalize(vec3(-.299,.232,-1.))));
       float shade=1.-smoothstep(.006,.17,dot(reflectedLight.directDiffuse,vec3(.213,.715,.072)));
       ${vehicle?`
-      // The environment probe was baked in full sun. Remove that fill
-      // under cover, retaining a little reflected light from nearby open
-      // regolith. Self-shadow alone must not switch off the hemisphere.
+      // The probe was baked in full sun. Under cover, narrow the sky and
+      // return broad, lower-angle light from the open side of the valley.
+      // Keep the bottom of each tread pinned in the contact shadow.
       float ground=${atlas?'groundVisibility(globalPos,worldN,weather.x)':'1.'};
       float down=max(0.,-worldN.y);
-      float hemisphere=.43+.57*down-.36*max(0.,worldN.y);
+      float clearance=smoothstep(-.07,.49,globalPos.y-weather.x);
+      float rake=max(0.,dot(worldN,vec3(-.764,-.39,.514)));
+      float hemisphere=.52+.48*down-.34*max(0.,worldN.y);
       float sky=mix(visibility,ground,.21+.29*down);
-      reflectedLight.indirectDiffuse*=mix(.52,1.,sky);
-      reflectedLight.indirectSpecular*=mix(.48,1.,sky);
-      vec3 bounce=mix(vec3(.066,.061,.056),vec3(.179,.17,.154),ground*(.54+.46*visibility));
-      bounce*=hemisphere*(.36+.64*ao)*(.49+.51*shade)*(1.-gold);
+      reflectedLight.indirectDiffuse*=mix(.73,1.,sky);
+      reflectedLight.indirectSpecular*=mix(.65,1.,sky);
+      float cover=(1.-sky)*shade;
+      float access=(.24+.76*ao)*(.38+.62*clearance)*(1.-gold)*(1.-.87*soot);
+      vec3 bounce=mix(vec3(.139,.141,.146),vec3(.198,.19,.175),ground);
+      bounce*=hemisphere*access*(.39+.61*shade+cover*(.39+.98*rake));
       reflectedLight.indirectDiffuse+=bounce*material.diffuseContribution;
-      reflectedLight.indirectSpecular+=bounce*material.specularColorBlended*(.51+.42*material.roughness);
+      reflectedLight.indirectSpecular+=bounce*material.specularColorBlended*(.61+.39*material.roughness+.41*fin);
+      // A grazing reflection rolls over the cage, sidewalls and crimped
+      // edges. The broad lobe on rubber falls away before the polished tip.
+      float rubber=float(tag==2.);
+      float edgeLight=(.39+.61*rake)*(.22+.78*clearance)*access*shade;
+      float fresnel=grazing*(.031+.115*cover+.033*ground)+
+                    cover*(rubber*(.017+.042*abs(N.x))+.039*fin+.054*polished);
+      reflectedLight.indirectSpecular+=vec3(.88,.943,1.)*edgeLight*fresnel;
+      ${rival?`
+      // The folded oxide panels catch a wider return than the round
+      // steel bow. Fade both into the scorched patch and contact shadow.
+      float bow=float(abs(finish.r-.78)<.01&&x>.57&&x<.87&&pn.y>1.09);
+      float reflected=shade*access*(.49+.47*hemisphere+.43*rake);
+      reflectedLight.indirectDiffuse+=material.diffuseContribution*vec3(.21,.17,.14)*primer*reflected;
+      reflectedLight.indirectSpecular+=vec3(.08,.096,.113)*reflected*
+        (bow*(.3+.7*grazing)+.3*primer*grazing+rubber*.08*abs(N.x));
+      reflectedLight.indirectSpecular*=mix(.08,1.,min(1.,lensPower));
+      reflectedLight.directSpecular*=mix(.08,1.,min(1.,lensPower));
+      `:`
+      // Soft OLED spill on the actual moving gloves, bezel and toggles.
+      if(panelLight.w>0.){
+        vec3 toPanel=panelLight.xyz-globalPos;
+        float d2=dot(toPanel,toPanel);
+        float facing=max(0.,dot(worldN,toPanel)*inversesqrt(d2+.012));
+        float spill=(1.-smoothstep(.035,.53,d2))*(.19+.81*facing)*panelLight.w;
+        reflectedLight.indirectDiffuse+=vec3(.052,.14,.195)*spill*ao*shade*material.diffuseContribution;
+        reflectedLight.indirectSpecular+=vec3(.016,.042,.064)*spill*ao*material.specularColorBlended;
+      }
+      `}
       `:''}
       reflectedLight.indirectSpecular*=1.+.54*gold+.22*polished;
       reflectedLight.indirectSpecular+=ao*shade*grazing*(.23+.77*earth)*vec3(.026,.055,.091)${vehicle?'*(.42+.58*sky)':''};
@@ -475,6 +534,7 @@ export class Rig {
   private heave=new Spring(20,10)
   private whip?:T.Object3D
   private state?:FinishState
+  get lights(){return this.state?.lights}
   private flex=0
   private whipSpeed=0
   private lastVel=0
@@ -506,16 +566,26 @@ export class Rig {
     this.whip?.rotation.set(0,0,0)
     this.flex=this.whipSpeed=this.lastVel=0
   }
+  damage(g:Encounter,side:number,reduced:boolean){
+    if(!this.state)return
+    // A ground strike removes 12% of remaining health, so use the recorded
+    // hit count for fuse failures and residual health for the burn depth.
+    const {weather,lights}=this.state
+    const damage=g.rivalDamage,t=g.elapsed
+    const level=g.hits>=3?3:g.hits>=2||damage>.45?2:g.hits>0||damage>.2||g.stun>0?1:0
+    weather.y=clamp(.27*level+damage)
+    weather.z=reduced?.77:.77+.16*Math.sin(t*17)+.07*Math.sin(t*41)
+    if(!level){lights.set(1,1,1,0);return}
+    // Irregular brownouts on one bank, then a blown fuse. The other bank
+    // sputters on its own clock even after the motor has recovered.
+    const supply=reduced?.54:smooth(-.43,.63,Math.sin(19*t)+.48*Math.sin(47*t)+.26*Math.cos(7*t))
+    const warning=reduced?.65:(.5+.5*Math.sin(t*(level===3?15.7:10.4)))**3
+    const bank=level===1?.006+.4*supply*supply:0
+    const survivor=level===1?1:level===2?.17+.98*supply:.024+.89*supply*supply
+    lights.set(bank,survivor,.22+(level===3?2.1:1.37)*warning,side)
+  }
   fittings(g:Encounter,dt:number,t:number,title:boolean){
     if(this.state)this.state.mechanics.z=smooth(0,.13,g.fireFlash)
-    // Both rigs have been posed. Use recorded hits and encounter time so a
-    // rewind or a photograph reproduces the same scorch and vent flicker.
-    const enemy=systems.get(g.rival)
-    if(enemy){
-      const phase=g.elapsed
-      enemy.weather.y=g.rivalDamage
-      enemy.weather.z=.77+.16*Math.sin(phase*17)+.07*Math.sin(phase*41)
-    }
     if(!this.head||!this.whip)return
     const p=g.player,r=g.rival
     // Look through the turn. As another driver closes, check the side
@@ -582,7 +652,6 @@ export class Rig {
       spring.quaternion.setFromUnitVectors(up,springVec.normalize())
     }
     if(this.state){
-      systems.set(car,this.state)
       this.state.mechanics.x=1.-Math.exp(-car.travel/330)
       this.state.mechanics.y=smooth(.82,6.,braking)
       this.state.weather.x=car.course.h(car.x,car.s)

@@ -170,8 +170,8 @@ export class Film {
         // Filter the requested stop first. A brief pulse crossing the cab
         // should not close the iris as if the entire road had lit up.
         vec4 old=texture2D(previous,vec2(.5));
-        float requested=.74*(1.-smoothstep(-5.71,-3.73,average));
-        float target=mix(old.a,requested,min(1.,response.y*2.58));
+        float requested=.78*(1.-smoothstep(-5.78,-3.63,average));
+        float target=mix(old.a,requested,min(1.,response.y*2.14));
         float change=(target-old.r)*(target>old.r?response.x:response.y);
         float ev=old.r+clamp(change,-evStep,evStep);
         // Resolve visibility over the solar disc once. Every photo tile
@@ -373,12 +373,14 @@ export class Film {
         x*=mix(vec3(.936,1.008,1.066),vec3(1.026,1.023,.984),smoothstep(.04,.39,sceneY));
         // Protect the ridges beyond the shadow boundary while the meter
         // still favours the dark foreground. No screen-space exposure mask.
-        x*=exp2(ev*(1.-.76*smoothstep(.032,.29,sceneY)));
+        float peak=max(x.r,max(x.g,x.b));
+        x*=exp2(ev*(1.-.87*smoothstep(.038,.32,max(sceneY,.34*peak))));
         x+=vec3(.48,.039,.006)*impact*smoothstep(.067,.53,r2);
         // A gentler toe retains the cool reflected light. Compress high
         // scene luminance before AgX, keeping the specular hue intact.
         float lum=dot(x,y);
-        x*=1.012*pow(clamp((lum+.016)/.196,.086,4.48),.324)/(1.+.072*max(0.,lum-.44));
+        float toe=.016+.012*(1.-smoothstep(.011,.092,lum));
+        x*=1.012*pow(clamp((lum+toe)/.196,.086,4.48),.324)/(1.+.072*max(0.,lum-.44));
         x=mix(x,vec3(dot(x,y)),.38*smoothstep(2.6,11.,lum));
         #ifdef TONE_MAPPING
           x=AgXToneMapping(x);
@@ -417,9 +419,11 @@ export class Film {
     if(!tile){
       // Dilate slowly in the shadow, contract quickly on return to sunlight.
       // Cuts and still frames start with a deterministic meter reading.
-      if(this.initialized&&dt>0){
-        this.response.value.set(damp(0,1,1.53,dt),damp(0,1,3.18,dt))
-        this.evStep.value=Math.min(.095,dt*1.17)
+      if(this.initialized){
+        // A zero-time repaint (pause, input, or photo UI) keeps the iris
+        // where it was. Only a reset or a deliberate cut reseeds the meter.
+        this.response.value.set(damp(0,1,1.64,dt),damp(0,1,2.97,dt))
+        this.evStep.value=Math.min(.052,dt*.98)
       }else{
         this.response.value.set(1,1)
         this.evStep.value=1

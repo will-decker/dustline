@@ -14,14 +14,17 @@ float occludedLight(vec3 world){
 }
 // A broad patch of ground reflects sunlight into the chassis. Sample the
 // static field away from the contact patch, never the moving car's shadow.
-// Offsets are in metres. A blockage affects one part of the patch at a time.
+// The footprint widens as the suspension lifts. Use the same four taps
+// for both the open area and the direction of the lit shoulder. This
+// keeps the return on a rolling wheel attached to the ground, not the eye.
 float groundVisibility(vec3 world,vec3 n,float floorY){
+  float span=1.+.21*clamp(world.y-floorY,0.,5.);
   vec3 p=vec3(world.x,floorY+.31,world.z);
-  p.xz+=n.xz*1.14;
-  return .25*(occludedLight(p+vec3(1.42,0.,.61))+
-              occludedLight(p-vec3(1.42,0.,.61))+
-              occludedLight(p+vec3(.81,0.,-1.76))+
-              occludedLight(p-vec3(.81,0.,-1.76)));
+  p.xz+=n.xz*span;
+  vec3 a=vec3(2.06,0.,.88)*span,b=vec3(1.48,0.,-3.39)*span;
+  vec2 facing=.5+.31*vec2(dot(n.xz,vec2(.92,.393)),dot(n.xz,vec2(.4,-.916)));
+  return .5*(mix(occludedLight(p-a),occludedLight(p+a),facing.x)+
+             mix(occludedLight(p-b),occludedLight(p+b),facing.y));
 }
 // Receiver-plane PCF. The rotation is a continuous function of atlas
 // coordinates, so a moving camera or an export tile never reseeds the disk.

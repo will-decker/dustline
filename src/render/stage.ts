@@ -46,12 +46,16 @@ export class Stage {
   private impactAge=0
   private contactAt=-1;private contactForce=0
   private rush=0;private thrust=0;private passPull=0;private passSide=0
+  private faultSide=0
+  private recovery=0;private recoveryPan=0;private recoveryPull=0
   private hardShock=false
   private lastSpeed=0
   private sway=new Spring(8.6,6.7)
   private bank=new Spring(9.2,6.6)
   private surge=new Spring(12,8)
   private crest=new Spring(11.5,8.5)
+  private heave=new Spring(4.7,4.6)
+  private descent=new Spring(5.3,5.3)
   private titleOffset=new T.Vector3()
   private titleAim=new T.Vector3()
   private titleHeading=0
@@ -103,7 +107,7 @@ export class Stage {
     this.loose.add(cargo);this.loose.visible=false;this.scene.add(this.loose)
     this.scene.add(hero,rival)
     this.effects=new Effects(this.scene,this.atlas,maps.course,maps.gravel,softGlow(),kit)
-    this.cockpit=new Cockpit(hero,renderer,this.effects.dust.viewport)
+    this.cockpit=new Cockpit(hero,renderer,this.effects.dust.viewport,this.car.lights)
     for(const group of [hero,rival])group.traverse(o=>{o.userData.mobile=true})
     this.ground.pulse.value=this.effects.pulse
     this.ground.burst.value=this.effects.burst
@@ -173,9 +177,12 @@ export class Stage {
     this.now=this.heading=this.camPitch=this.airPull=this.pan=this.impact=this.launch=0
     this.portrait=undefined
     this.trackSide=this.alongside=this.crossing=this.pull=this.sweep=this.tuck=0
+    this.recovery=this.recoveryPan=this.recoveryPull=0
+    if(!game.hits)this.faultSide=0
     this.impactAge=this.contactForce=this.rush=this.thrust=this.passPull=this.passSide=this.throttle=0
     this.contactAt=-1;this.hardShock=false;this.lastSpeed=game.player.speed
     this.sway.reset();this.bank.reset();this.surge.reset();this.crest.reset()
+    this.heave.reset();this.descent.reset()
     // The tactical HUD owns damage direction. Give the grade the live
     // encounter without the red wash, leaving hitFlash intact for the HUD,
     // recorded samples, and the opposite driver's view.
@@ -249,7 +256,10 @@ export class Stage {
     target.y=mix(p.pos.y,r.pos.y,weight)+(front?.49:.62)
     if(!cut)this.lensAim.lerp(target,1-Math.exp(-16*dt))
     else this.lensAim.copy(target)
-    const spread=front?weight*separation:show*(across*.506+Math.abs(ahead)*.265)
+    // At an overhead hit the two tracks can nearly coincide on the map.
+    // Frame the vertical gap in the shared replay and its wide photo too.
+    const span=Math.hypot(.506*across,.81*(r.pos.y-p.pos.y))
+    const spread=front?weight*separation:show*(span+Math.abs(ahead)*.265)
     const distance=still?(still.follow?8.49:10.01+spread*1.28):
       front?mix(10.21,8.29,smooth(CUT,1,u))+1.34*spread:10.46+spread*1.28-.98*u
     const aim=this.lensAim
@@ -301,13 +311,22 @@ export class Stage {
     }
     this.terrain.lod(car.x,car.s)
     this.enemy.pose(r)
-    if(r.active)this.ground.hubB.value.copy(r.pos)
+    if(r.active){
+      this.ground.hubB.value.copy(r.pos)
+      // Latch the first struck side in the rival's frame. Keep it across
+      // passes, checkpoint retries and arbitrary seeks through this run.
+      if(!this.faultSide&&(game.hits||game.stun>0)){
+        side.set(1,0,0).applyQuaternion(r.q)
+        this.faultSide=target.subVectors(car.pos,r.pos).dot(side)<0?-1:1
+      }
+      this.enemy.damage(game,this.faultSide,this.film.reduced)
+    }
     else this.ground.hubB.value.set(0,200,0)
     this.effects.update(game,dt,this.renderer.domElement.height)
     this.now+=dt
     this.set.step(car.s,this.now,game,dt)
     this.cell.value=game.energy
-    this.drive.value=game.stun>0?.021+.32*Math.pow(.5+.5*Math.cos(game.elapsed*16),5):1
+    this.drive.value=game.stun>0?(this.film.reduced?.15:.021+.32*Math.pow(.5+.5*Math.cos(game.elapsed*16),5)):1
     this.car.pose(car)
     // A scrub can jump backwards or span seconds in one event. Pose
     // the driver from this moment independently of the prior frame.
@@ -387,7 +406,8 @@ export class Stage {
       const preload=(pressure*(.07+.14*climb)+.09*climb*clamp(car.ground/2)+.105*car.shock)*speed
       const release=climb*smooth(0,.21,car.air)*(1-smooth(.49,1.18,car.air))
       const load=this.crest.step(motion*(preload+.54*release+clamp(.09*car.vel.y,-.1,.2)),dt)
-      const elevation=smooth(.14,2,car.pos.y-this.maps.course.h(car.x,car.s)-RIDE)
+      const altitude=car.pos.y-this.maps.course.h(car.x,car.s)-RIDE
+      const elevation=smooth(.14,2,altitude)
       const lift=elevation*smooth(.024,.37,car.air)
       this.airPull=damp(this.airPull,lift,lift>this.airPull?4.6:3.4,dt)
       const lateral=(r.x-car.x)*side.x+(car.s-r.s)*side.z
@@ -431,12 +451,34 @@ export class Stage {
       // A brief rear-quarter view separates the front and rear tyres.
       // Yield to a shared shot or the overhead pass, and to the terrain
       // clearance check below. A small hop has almost no airPull.
-      const reveal=a||this.rear?0:motion*this.airPull*(1-.8*this.alongside)*(1-this.crossing)*
-        smooth(.09,.57,car.air)*(1-smooth(.59,1.42,car.air))*smooth(.11,1.26,car.vel.y)
+      const flight=a||this.rear?0:motion*this.airPull*(1-.8*this.alongside)*(1-this.crossing)
+      const reveal=flight*smooth(.09,.57,car.air)*(1-smooth(.74,1.72,car.air))*smooth(-.45,1.32,car.vel.y)
+      // Let the chassis climb ahead of the boom. As vertical speed turns
+      // over, the eye catches up and looks down past the suspended tyres.
+      // Use actual clearance so a short hop doesn't get a landing crane.
+      const lag=this.heave.step(flight*clamp(.79+.46*car.vel.y,0,1.14),dt)
+      const landing=this.descent.step(flight*smooth(.57,-1.6,car.vel.y)*smooth(.09,1.63,altitude),dt)
       // Give side-by-side drivers a little breathing room at the lip.
       // As the suspension extends, spend that room on the hanging wheels.
-      const distance=(a?8.68+speed*.32:7.11-speed*.39)-this.rush*.95+surge+.5*smooth(.76,.46,cam.aspect)+
+      const chase=(a?8.68+speed*.32:7.11-speed*.39)-this.rush*.95+surge+.5*smooth(.76,.46,cam.aspect)+
         this.airPull*.74+this.alongside*.94+this.passPull+this.passSide*(.64-.46*this.airPull)+this.pull
+      // A struck car can lose several metres before the normal pass pan
+      // responds. Predict its depth one reaction time ahead, then spend
+      // extra boom length only when its rear axle would pass the lens.
+      const recover=follow&&game.stun>0?motion*smooth(38,25,Math.hypot(lateral,lead))*
+        smooth(10,1,lead)*smooth(-15,-9,lead)*smooth(1.6,4.8,across)*(a?.38:1):0
+      this.recovery=damp(this.recovery,recover,recover>this.recovery?11:3.6,dt)
+      const predicted=lead+clamp(closing*.19,-1.58,0)
+      const edge=smooth(.57,1.59,across/Math.max(1,chase+predicted))
+      const room=this.recovery*edge*(1-hang)*(1-this.crossing)
+      const pull=room*clamp(3.85+.13*across-predicted-chase,0,7.05)
+      this.recoveryPull=damp(this.recoveryPull,pull,pull>this.recoveryPull?11:4.7,dt)
+      this.recoveryPan=damp(this.recoveryPan,room*clamp(lateral/4,-1,1),10,dt)
+      // A wide pass has already moved the driver towards the outer third.
+      // Reserve the full swing for a rival sliding behind the rear axle.
+      const balance=(.56+.44*smooth(2,7,-predicted))*(1-.42*this.passSide)
+      const bias=this.rear?0:this.recoveryPan*balance
+      const distance=chase+(this.rear?0:this.recoveryPull)
       const h=this.maps.course.h(car.x+ahead.x*12,car.s-ahead.z*12)-this.maps.course.h(car.x,car.s)
       this.camPitch=damp(this.camPitch,clamp(h/12,-.12,.09),2.5,dt)
       this.armHeight=damp(this.armHeight,car.pos.y,10.2-4.4*motion*release,dt)
@@ -444,7 +486,7 @@ export class Stage {
       cam.position.copy(car.pos).addScaledVector(ahead,-distance)
       const stance=a?3.12-.37*this.rush:1.89-.14*speed-.41*this.rush
       cam.position.y=this.armHeight+stance-this.camPitch*3+this.flightLift*this.airPull
-      cam.position.y-=load+2.02*reveal+.47*dip+.027*shudder+.072*this.thrust
+      cam.position.y-=load+1.58*reveal+lag-1.08*landing+.47*dip+.027*shudder+.072*this.thrust
       cam.position.y+=this.crossing*(.49+.116*high)-this.sweep*.33
       cam.position.y=Math.max(cam.position.y,this.maps.course.h(cam.position.x,-cam.position.z)+.74)
       target.copy(car.pos).addScaledVector(ahead,7.1)
@@ -452,21 +494,33 @@ export class Stage {
       // Aim high for the overhead pass only. When the rival leads on
       // the other route, looking that far up cuts off the rear tyres.
       const overhead=this.crossing*(1-.66*smooth(2,12,lead))
-      target.y+=overhead*(.35+high*.442)+1.49*reveal-load*.32-.21*dip
+      target.y+=overhead*(.35+high*.442)+1.23*reveal-1.08*lag-1.27*landing-load*.32-.21*dip
       const pursuit=framing*(1-smooth(23,51,lead))*(1-this.crossing*.35)
       const pan=pursuit*clamp(lateral*(.22+.084*this.alongside+.04*this.airPull),-3.34,3.34)
       this.pan=damp(this.pan,pan+.38*ambush*this.trackSide,5.2+4.5*approaching,dt)
-      const lateralRoom=clamp(cam.aspect/1.76,.28,1)
+      // Preserve a shared landscape composition as the rival drops back.
+      // On portrait displays leave the smaller pan and favour the driver.
+      const shared=motion*mix(this.alongside,1,Math.abs(this.recoveryPan))*smooth(.8,1.25,cam.aspect)
+      const lateralRoom=mix(clamp(cam.aspect/1.76,.28,1),1,shared)
       const framePan=this.pan*lateralRoom
       const quarter=2.04*reveal*this.trackSide*lateralRoom
       target.addScaledVector(side,clamp(-car.drift*.15,-.68,.68)+framePan-.78*quarter)
       cam.position.addScaledVector(side,sway-.17*framePan+quarter+lateralRoom*
         this.trackSide*(this.airPull*(this.flightSide+.67*motion)+this.alongside*1.72-.23*ambush))
       const slide=this.trackSide*this.passSide*(1-this.crossing)
-      cam.position.addScaledVector(side,slide*1.45*lateralRoom)
-      target.addScaledVector(side,slide*1.51*lateralRoom)
+      const shoulder=motion*smooth(.6,-2.7,lead)*(1-hang)
+      cam.position.addScaledVector(side,slide*(1.45+.65*shoulder)*lateralRoom)
+      target.addScaledVector(side,slide*(1.51+1.27*shoulder)*lateralRoom)
       cam.position.addScaledVector(side,3.7*this.sweep*lateralRoom)
       target.addScaledVector(side,-1.8*this.sweep*lateralRoom)
+      cam.position.addScaledVector(side,2.43*bias*lateralRoom)
+      target.addScaledVector(side,(3.81+.19*distance)*bias*lateralRoom)
+      // Give the jump priority over a departing rival at Dish Crater.
+      // Limit the full diagonal, including lateral swing and vertical lag.
+      if(game.sector===1&&!a){
+        boom.copy(cam.position).sub(car.pos)
+        if(boom.lengthSq()>10.48**2)cam.position.copy(car.pos).add(boom.setLength(10.48))
+      }
       // Lift the boom if the line from the roof to the camera grazes the berm.
       for(let i=1;i<=8;i++){
         const q=i/8
@@ -521,24 +575,25 @@ export class Stage {
         target.lerp(ahead.set(car.pos.x-.953,car.pos.y+.673,car.pos.z+1.51),arrival)
       }
       const lens=(a?54:48)+this.tuck*6.5+this.alongside*3.8+this.passSide*2.45-arrival*6+ambush*2.8+this.airPull*.94+this.crossing*4.31
-      cam.fov=lens+speed*3.45+this.rush*8.05+this.thrust*6.55+smooth(1.28,.59,cam.aspect)*20
+      const widen=this.rear?0:Math.abs(this.recoveryPan)*(3.4+1.65*this.passSide)+shared*clamp(1.76/cam.aspect-1,0,.4)*43
+      cam.fov=lens+speed*3.45+this.rush*8.05+this.thrust*6.55+widen+smooth(1.28,.59,cam.aspect)*20
       if(this.rear)this.launch=0
       if(this.launch>0){
         // Dive to the outside rear hub, swing around it, then crane up
         // into the live boom. Interpolate polar coordinates so the arc
         // never takes a shortcut through the wheel or the cargo rack.
-        this.launch=Math.max(0,this.launch-dt/1.58)
-        const u=1-this.launch,dive=smooth(0,.36,u),swing=smooth(.26,.94,u),rise=smooth(.38,1,u)
+        this.launch=Math.max(0,this.launch-dt/2.24)
+        const u=1-this.launch,dive=smooth(0,.29,u),swing=smooth(.33,.99,u),rise=smooth(.52,1,u)
         const narrow=smooth(1.42,.68,cam.aspect)
         boom.copy(cam.position).sub(car.pos)
-        const bearing=mix(mix(this.launchBearing,.79,dive),Math.atan2(boom.dot(side),-boom.dot(ahead)),swing)
-        const range=mix(mix(this.launchRange,4.86*Math.max(1,.86/cam.aspect),dive),Math.hypot(boom.x,boom.z),rise)
+        const bearing=mix(mix(this.launchBearing,.804,dive),Math.atan2(boom.dot(side),-boom.dot(ahead)),swing)
+        const range=mix(mix(this.launchRange,5.11*Math.max(1,.86/cam.aspect),dive),Math.hypot(boom.x,boom.z),rise)
         cam.position.copy(car.pos).addScaledVector(side,range*Math.sin(bearing)).addScaledVector(ahead,-range*Math.cos(bearing))
         cam.position.y=Math.max(this.maps.course.h(cam.position.x,-cam.position.z)+.51,
           car.pos.y+mix(mix(this.titleOffset.y,-.247,dive),boom.y,rise))
-        focus.copy(this.titleAim).lerp(boom.set(0,.255+.19*narrow,0),smooth(0,.46,u)).add(car.pos)
+        focus.copy(this.titleAim).lerp(boom.set(0,.329+.14*narrow,0),smooth(0,.4,u)).add(car.pos)
         target.lerp(focus,1-rise)
-        cam.fov=mix(mix(this.startFov,46+25*narrow,dive),cam.fov,rise)
+        cam.fov=mix(mix(this.startFov,48+23*narrow,dive),cam.fov,rise)
       }
       cam.lookAt(target)
       if(!this.film.reduced){
