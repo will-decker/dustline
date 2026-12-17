@@ -1,81 +1,132 @@
 import * as T from 'three'
-import { type Course, GRAVITY, randomSequence,STEP,smooth } from '../simulation/course'
+import { type Course, GRAVITY, randomSequence, smooth } from '../simulation/course'
 
-const temp=new T.Object3D()
+const temp=new T.Object3D(), normal=new T.Vector3()
+const count=512
 class Chip {
   p=new T.Vector3()
   v=new T.Vector3()
   spin=new T.Vector3()
+  rotation=new T.Vector3()
+  shape=new T.Vector3()
+  shade=new T.Color()
   size=0
   born=-10
+  last=0
   bounced=false
 }
-const count=182
-// The finest grains are GPU point sprites. Larger shards use actual basalt
-// geometry and cast their own shadows as they jump and bounce in lunar gravity.
+
+// The small, fractured basalt mesh is shared by all the clods. Only the live
+// subset collides with the height field. Build render matrices once per frame,
+// even during 120 Hz simulation, replay pre-roll and long seeks.
 export class Fragments {
   pool=Array.from({length:count},()=>new Chip())
   mesh:T.InstancedMesh
   index=0
   rng=randomSequence(81001)
-  constructor(scene:T.Scene,kit:T.Group,private course:Course){
+  private live:Chip[]=[]
+  private dirty=false
+  constructor(scene:T.Scene,kit:T.Group,private course:Course,
+              private onBounce?:(p:T.Vector3,v:T.Vector3,size:number)=>void){
     const geo=(kit.getObjectByName('Rock7') as T.Mesh).geometry
-    const mat=new T.MeshStandardMaterial({color:0x626163,roughness:.92})
+    const mat=new T.MeshStandardMaterial({color:0x787574,roughness:.94})
     const mesh=this.mesh=new T.InstancedMesh(geo,mat,count)
     mesh.instanceMatrix.setUsage(T.DynamicDrawUsage)
+    mesh.setColorAt(0,new T.Color())
+    mesh.instanceColor!.setUsage(T.DynamicDrawUsage)
     mesh.userData.mobile=true
     mesh.castShadow=mesh.receiveShadow=true
     mesh.frustumCulled=false
-    mesh.visible=false
-    const color=new T.Color()
-    for(let i=0;i<count;i++){
-      const v=.23+.9*this.rng()
-      mesh.setColorAt(i,color.setRGB(v,v*.985,v*.971))
-    }
+    mesh.visible=false;mesh.count=0
     scene.add(mesh)
   }
   clear(){
     this.rng=randomSequence(81001)
-    this.index=0;this.mesh.visible=false
+    this.index=this.live.length=this.mesh.count=0
+    this.dirty=this.mesh.visible=false
     for(const b of this.pool)b.born=-10
   }
-  spray(p:T.Vector3,t:number,scale:number,carry?:T.Vector3){
-    const rng=this.rng
-    for(let j=0;j<scale*145;j++){
-      const b=this.pool[this.index++%count]
-      b.born=t
-      const a=rng()*2*Math.PI, rad=.014+.25*rng()
-      b.bounced=false
-      b.p.set(p.x+rad*Math.cos(a),p.y+.049,p.z+rad*Math.sin(a))
-      b.size=(.012+.087*rng()**2)*(carry?.73:1)
-      const spread=1.2+rng()*4.6
-      b.v.set(Math.cos(a)*spread-.78,(carry?.37:1)*(.54+3.8*rng()**1.34),Math.sin(a)*spread)
-      if(carry)b.v.addScaledVector(carry,.38+rng()*.29)
-      b.spin.set(rng()*18,rng()*16,rng()*23)
-    }
-    this.mesh.visible=true
+  private spawn(p:T.Vector3,t:number,size:number){
+    const b=this.pool[this.index++%count],rand=this.rng
+    if(b.born<0)this.live.push(b)
+    b.born=b.last=t;b.bounced=false;b.size=size
+    b.p.copy(p);b.p.y+=size*.62
+    // Flaky chips, angular splinters and stockier stones have different
+    // silhouettes. Keep the same albedo when the live instance list compacts.
+    b.shape.set(.79+rand()*.74,.35+rand()*.68,.57+rand()*.58)
+    const shade=.24+rand()*.91
+    b.shade.setRGB(shade,shade*.995,shade*.978)
+    b.spin.set((rand()-.5)*32,(rand()-.5)*25,(rand()-.5)*41)
+    b.rotation.set(rand()*6.28,rand()*6.28,rand()*6.28)
+    this.dirty=true
+    return b
   }
-  tick(t:number){
-    if(!this.mesh.visible)return
-    let n=0
-    for(const b of this.pool){
-      const life=t-b.born
-      if(life>2.7)continue
-      b.v.y-=GRAVITY*STEP
-      b.p.addScaledVector(b.v,STEP)
-      const floor=this.course.h(b.p.x,-b.p.z)+.4*b.size
-      if(b.p.y<floor){
-        if(b.bounced||b.v.y>0){b.born=-10;continue}
-        b.bounced=true
-        b.v.multiplyScalar(.36);b.v.y*=-1
-        b.p.y=floor
+  kick(p:T.Vector3,t:number,velocity:T.Vector3){
+    const b=this.spawn(p,t,.014+.046*this.rng()**2)
+    b.v.copy(velocity)
+  }
+  spray(p:T.Vector3,t:number,scale:number,carry?:T.Vector3){
+    const rand=this.rng
+    for(let j=0;j<scale*156;j++){
+      const b=this.spawn(p,t,(.014+.106*rand()**2.4)*(carry?.68:1))
+      const a=rand()*Math.PI*2,x=Math.cos(a),z=Math.sin(a),rad=.024+.17*rand()
+      b.p.x+=x*rad;b.p.z+=z*rad
+      const spread=1+rand()*(carry?3.6:5.8)
+      b.v.set(x*spread,(carry?.57:1)*(.55+3.35*rand()**1.4),z*spread)
+      if(carry){
+        const f=.34+rand()*.33
+        b.v.x+=carry.x*f;b.v.z+=carry.z*f
       }
-      temp.position.copy(b.p)
-      temp.rotation.set(life*b.spin.x,life*b.spin.y,life*b.spin.z)
-      temp.scale.set(1,.73,1).multiplyScalar(b.size*(1-smooth(2.1,2.7,life)))
-      temp.updateMatrix()
-      this.mesh.setMatrixAt(n++,temp.matrix)
     }
-    this.mesh.count=n;this.mesh.visible=n>0;this.mesh.instanceMatrix.needsUpdate=true
+  }
+  tick(t:number,draw=true){
+    if(!this.live.length)return
+    this.dirty=true
+    for(let i=this.live.length-1;i>=0;i--){
+      const b=this.live[i],dt=Math.max(0,t-b.last)
+      b.last=t
+      b.rotation.addScaledVector(b.spin,dt)
+      b.p.addScaledVector(b.v,dt)
+      b.p.y-=.5*GRAVITY*dt*dt
+      b.v.y-=GRAVITY*dt
+      const {x,z}=b.p, floor=this.course.h(x,-z)+.52*b.size
+      if(t-b.born>5.6||(b.p.y<=floor&&b.bounced)){
+        b.born=-10
+        this.live[i]=this.live[this.live.length-1];this.live.pop()
+        continue
+      }
+      if(b.p.y>floor)continue
+      b.p.y=floor
+      // Reflect in the slope normal. Horizontal momentum survives a glancing
+      // skip, while the normal component is lost to compression of the soil.
+      normal.set(this.course.h(x-.12,-z)-this.course.h(x+.12,-z),.24,
+        this.course.h(x,-z+.12)-this.course.h(x,-z-.12)).normalize()
+      const impact=-b.v.dot(normal)
+      if(impact<=0)continue
+      b.bounced=true
+      b.v.addScaledVector(normal,impact*1.59).multiplyScalar(.56)
+      b.spin.multiplyScalar(.56)
+      if(b.size>.039&&impact>.55)this.onBounce?.(b.p,b.v,b.size)
+    }
+    if(draw)this.sync()
+  }
+  sync(){
+    if(!this.dirty)return
+    this.dirty=false
+    const mesh=this.mesh
+    let n=0
+    for(const b of this.live){
+      const age=b.last-b.born
+      temp.position.copy(b.p)
+      temp.rotation.setFromVector3(b.rotation)
+      temp.scale.copy(b.shape).multiplyScalar(b.size*(1-smooth(4.8,5.6,age)))
+      temp.updateMatrix()
+      mesh.setMatrixAt(n,temp.matrix)
+      mesh.setColorAt(n++,b.shade)
+    }
+    mesh.count=n;mesh.visible=n>0
+    if(n)for(const a of [mesh.instanceMatrix,mesh.instanceColor!]){
+      a.clearUpdateRanges();a.addUpdateRange(0,n*a.itemSize);a.needsUpdate=true
+    }
   }
 }
