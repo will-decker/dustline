@@ -228,7 +228,7 @@ class Signals {
   }
   // Local light on the broken reflector, with the same phase as each arc.
   // Keeping it in this material avoids extra dynamic lights on the whole set.
-  reflector(mat:T.MeshStandardMaterial){
+  reflector<M extends T.MeshStandardMaterial>(mat:M):M{
     const finish=mat.onBeforeCompile,key=mat.customProgramCacheKey()
     mat.customProgramCacheKey=()=>key+'-reflector'
     mat.onBeforeCompile=(shader,renderer)=>{
