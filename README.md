@@ -3,7 +3,7 @@
 Carry the last working power cell through the ruins of a lunar radio telescope. Set your line before the crest. Once the wheels leave the ground you have a steady aim and no steering.
 
 - **Play in the browser:** [dustline-lunar.vercel.app](https://dustline-lunar.vercel.app/)
-- **Run or save the single offline HTML file (22.89 MiB):** [DUSTLINE.html](https://dustline-lunar.vercel.app/DUSTLINE.html) · [GitHub Releases](https://github.com/will-decker/dustline/releases/latest)
+- **Run or save the single offline HTML file (16.77 MiB):** [DUSTLINE.html](https://dustline-lunar.vercel.app/DUSTLINE.html) · [GitHub Releases](https://github.com/will-decker/dustline/releases/latest)
 
 `DUSTLINE.html` packs the entire game — Three.js renderer, Rapier 3D physics WASM, Blender GLB models, NASA LROC lunar terrain, procedural vacuum audio, fonts, and licenses — into one standalone file via [`scripts/offline.mjs`](scripts/offline.mjs). Save it locally and double-click it (`file://`): zero server, zero CDN, zero external network requests. Solo modes (Chase, Quick Run, AI Duel) run completely offline; private 1v1 online rooms require the optional Node WebSocket server below.
 

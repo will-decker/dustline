@@ -20,6 +20,7 @@ assert.equal(styles.length,1)
 assert.equal(output.length,3,'Only HTML, JavaScript and inline-font CSS are expected')
 const safe=code=>code.replace(/<\/script/gi,'<\\/script')
 let html=String(output.find(file=>file.fileName==='index.html').source)
+html=html.replace(/<!-- prefetch -->[\s\S]*?<!-- \/prefetch -->\s*/,'')
 html=html.replace(/<script type="module"[^>]*><\/script>/,'')
 html=html.replace(/<link rel="stylesheet"[^>]*>/,()=>'<style>'+styles[0].source+'</style>')
 for(const name of ['badge','wordmark']){

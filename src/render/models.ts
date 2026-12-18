@@ -1,15 +1,25 @@
 import * as T from 'three'
 import { enamel } from '../palette'
 import { distantShadow,SUN,type SunAtlas } from './sun'
-import { gameFile } from './file'
+import { gameFile, prefetchedBuffer } from './file'
 import { Spring } from './cockpit'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { Buggy, RIDE, RADIUS } from '../simulation/buggy'
 import { clamp,damp,smooth } from '../simulation/course'
 import type { Encounter } from '../simulation/encounter'
+const gltfLoader=new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
 export async function model(name:string) {
-  const data=await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).loadAsync(gameFile('/geo/'+name+'.glb'))
+  const path='/geo/'+name+'.glb'
+  const cached=prefetchedBuffer(path)
+  if(cached){
+    const buf=await cached
+    if(buf){
+      const data=await gltfLoader.parseAsync(buf,'/geo/')
+      return data.scene
+    }
+  }
+  const data=await gltfLoader.loadAsync(gameFile(path))
   return data.scene
 }
 // Each assembly shares a single material. Drive its finish from the same

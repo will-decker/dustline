@@ -114,6 +114,7 @@ export class Stage {
     this.film=new Film(renderer,[...this.car.wheels,...this.enemy.wheels])
     this.prepareEffects()
   }
+  private cockpitWarmed=false
   // Force the rival, additive pulses, and instanced debris through the actual
   // material and shadow passes while the loading screen is up. This avoids
   // first-use driver compilation during the initial encounter. No game ticks,
@@ -133,17 +134,24 @@ export class Stage {
     effects.hot.visible=effects.cold.visible=effects.light.visible=true
     if(this.film.enabled)renderer.setRenderTarget(this.film.target)
     renderer.render(this.scene,camera)
-    this.cockpit.warm(renderer,this.scene,camera)
+    renderer.setRenderTarget(previous)
+    enemy.root.visible=false
+    effects.clear()
+  }
+  warmDeferred(){
+    if(this.cockpitWarmed)return
+    this.cockpitWarmed=true
+    const previous=this.renderer.getRenderTarget()
+    if(this.film.enabled)this.renderer.setRenderTarget(this.film.target)
+    this.cockpit.warm(this.renderer,this.scene,this.camera)
+    this.renderer.setRenderTarget(previous)
     // The Latin font subset lacks the route arrows. Resolve their system
-    // fallback during loading so the first fork doesn't stall the chase.
+    // fallback during idle title time so the first fork doesn't stall the chase.
     const labels=document.createElement('canvas').getContext('2d')
     if(labels){
       labels.font='500 15px "IBM Plex Mono",monospace'
       labels.measureText('← →')
     }
-    renderer.setRenderTarget(previous)
-    enemy.root.visible=false
-    effects.clear()
   }
   resize(){
     const w=innerWidth,h=innerHeight

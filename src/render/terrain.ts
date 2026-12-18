@@ -1,9 +1,26 @@
 import * as T from 'three'
-import { gameFile } from './file'
-import { clamp, Course, CRATER, EX, line, mix, smooth } from '../simulation/course'
+import { gameFile, prefetchedBuffer } from './file'
+import { clamp, Course, CRATER, EX, ES, NX, NS, line, mix, smooth } from '../simulation/course'
 
 import { distantShadow,SUN, type SunAtlas } from './sun'
+async function decodeDeltaGzip(buf:ArrayBuffer){
+  const stream=new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))
+  const decoded=await new Response(stream).arrayBuffer()
+  const words=new Int16Array(decoded)
+  for(let i=1;i<words.length;i++)words[i]+=words[i-1]
+  return words
+}
 export async function grid(url:string){
+  if(import.meta.env.MODE!=='offline'&&typeof DecompressionStream==='function'&&url.endsWith('.bin')){
+    const dgz=url.slice(0,-4)+'.dgz'
+    const cached=prefetchedBuffer(dgz)
+    if(cached){
+      const buf=await cached
+      if(buf)return decodeDeltaGzip(buf)
+    }
+    const res=await fetch(dgz)
+    if(res.ok)return decodeDeltaGzip(await res.arrayBuffer())
+  }
   const res=await fetch(gameFile(url))
   if(!res.ok)throw new Error('Unable to read '+url)
   return new Int16Array(await res.arrayBuffer())
@@ -15,10 +32,11 @@ export async function map(name:string, loop=false) {
   t.flipY=false;t.anisotropy=loop?8:4
   return t
 }
-export async function landscapeData(){
+export async function landscapeData(onStep?:()=>void){
+  const track=<V>(p:Promise<V>)=>onStep?p.then(v=>{onStep();return v}):p
   const [run,outer,floor,valley,gravel,powder,earth,extension,basin,relief]=await Promise.all([
-    grid('/maps/run.bin'),grid('/maps/valley.bin'),map('floor.webp'),map('valley.webp'),
-    map('gravel.webp',true),map('powder.webp',true),map('earth.jpg'),grid('/maps/extension.bin'),map('basin.webp'),map('relief.webp',true)])
+    track(grid('/maps/run.bin')),track(grid('/maps/valley.bin')),track(map('floor.webp')),track(map('valley.webp')),
+    track(map('gravel.webp',true)),track(map('powder.webp',true)),track(map('earth.webp')),track(grid('/maps/extension.bin')),track(map('basin.webp')),track(map('relief.webp',true))])
   earth.colorSpace=T.SRGBColorSpace
   return {course:new Course(run,extension),basin,relief,outer,floor,valley,gravel,powder,earth}
 }
@@ -46,22 +64,48 @@ export function surveyMap(course:Course){
   const existing=surveys.get(course)
   if(existing)return existing
   const rows=2881,bytes=new Uint8Array(EX*rows*4)
+  const data=course.data,ext=course.extension
+  // Direct integer grid reads match Math.round(course.h(i*.5-152, j*.5-80)*500)+32768
+  // bit-for-bit without 1.75M bilinear interpolation calls on boot.
   for(let j=0;j<rows;j++){
     const s=j*.5-80,route=line(s)
-    for(let i=0;i<EX;i++){
-      const x=i*.5-152,k=(j*EX+i)*4,h=Math.round(course.h(x,s)*500)+32768
-      bytes[k]=h>>8;bytes[k+1]=h&255
-      bytes[k+3]=clamp(Math.round(128+(x-route)*20),0,255)
+    const rowBase=j*EX*4
+    if(ext&&j>=992){
+      const extRow=(j-992<ES?j-992:ES-1)*EX
+      for(let i=0;i<EX;i++){
+        const k=rowBase+i*4
+        const h=ext[extRow+i]+32768
+        bytes[k]=h>>8;bytes[k+1]=h&255
+        const d=Math.round(128+(i*.5-152-route)*20)
+        bytes[k+3]=d<0?0:d>255?255:d
+      }
+    }else{
+      const srcRow=(j<NS?j:NS-1)*NX
+      for(let i=0;i<EX;i++){
+        const k=rowBase+i*4
+        const ci=i<80?0:i>528?448:i-80
+        const h=data[srcRow+ci]+32768
+        bytes[k]=h>>8;bytes[k+1]=h&255
+        const d=Math.round(128+(i*.5-152-route)*20)
+        bytes[k+3]=d<0?0:d>255?255:d
+      }
     }
   }
   for(const {x,s,r,spine} of course.boulders){
     const u=(x+152)*2,v=(s+80)*2,extent=r*3.5
     const fill=spine?.34:.23+.77*smooth(.54,2.2,r)
-    for(let j=Math.max(0,Math.floor(v-extent));j<=Math.min(rows-1,v+extent);j++){
-      for(let i=Math.max(0,Math.floor(u-extent));i<=Math.min(EX-1,u+extent);i++){
-        const k=(j*EX+i)*4+2
-        const d=Math.hypot(i-u,j-v)*.5/r+.19*strata(i*.41,j*.41)
-        bytes[k]=Math.max(bytes[k],255*fill*(1-smooth(.68,1.52,d)))
+    const invR=.5/r,j0=Math.max(0,Math.floor(v-extent)),j1=Math.min(rows-1,v+extent)
+    const i0=Math.max(0,Math.floor(u-extent)),i1=Math.min(EX-1,u+extent)
+    for(let j=j0;j<=j1;j++){
+      const dv=j-v,dv2=dv*dv,rowOff=j*EX,vj=j*.41
+      for(let i=i0;i<=i1;i++){
+        const du=i-u
+        const d=Math.sqrt(du*du+dv2)*invR+.19*strata(i*.41,vj)
+        if(d>=1.52)continue
+        const t=d<=.68?0:(d-.68)/.84
+        const val=255*fill*(1-t*t*(3-2*t))
+        const k=(rowOff+i)*4+2
+        if(val>bytes[k])bytes[k]=val
       }
     }
   }
@@ -72,18 +116,18 @@ export function surveyMap(course:Course){
   return survey
 }
 
+function strataCorner(i:number,j:number){
+  let h=Math.imul(i,0x27d4eb2d)^Math.imul(j,0x165667b1)
+  h=Math.imul(h^(h>>>15),0x85ebca6b)
+  return (h^(h>>>13))/2147483648
+}
 // Linear interpolation over triangular beds gives a fracture a sharp
 // change of slope. The offsets are fixed to the survey, even across LODs.
 function strata(u:number,v:number){
   const x=Math.floor(u),y=Math.floor(v),a=u-x,b=v-y
-  const corner=(i:number,j:number)=>{
-    let h=Math.imul(i,0x27d4eb2d)^Math.imul(j,0x165667b1)
-    h=Math.imul(h^(h>>>15),0x85ebca6b)
-    return (h^(h>>>13))/2147483648
-  }
-  const left=corner(x,y),right=corner(x+1,y+1)
-  return a>b?left*(1-a)+corner(x+1,y)*(a-b)+right*b:
-    left*(1-b)+corner(x,y+1)*(b-a)+right*a
+  const left=strataCorner(x,y),right=strataCorner(x+1,y+1)
+  return a>b?left*(1-a)+strataCorner(x+1,y)*(a-b)+right*b:
+    left*(1-b)+strataCorner(x,y+1)*(b-a)+right*a
 }
 
 // Sculpt only the distant DEM. The driving surface and its Rapier samples
@@ -92,48 +136,58 @@ function strata(u:number,v:number){
 function highlands(outer:Int16Array){
   const size=Math.sqrt(outer.length),heights=new Float32Array(outer.length)
   const data=new Uint8Array(outer.length*4)
-  for(let j=0;j<size;j++)for(let i=0;i<size;i++){
-    const k=j*size+i,x=5*i-1920,s=5*j-1280
-    const edge=Math.hypot(x,Math.max(0,Math.abs(s-640)-584))
-    const h=outer[k]*.02*(1-.22*smooth(151,630,edge))
-    heights[k]=h
-    if(edge<175)continue
-    const west=x<0
-    const warp=11*Math.sin(.009*s+.013*x)+5*Math.sin(.026*s-.019*x)+1.7*Math.sin(.068*s+.039*x)
-    const bed=h+.048*x+(west?.051:-.024)*(s-640)+warp
-    // Three distinct bed contacts, a dark mare seam and a collapsed
-    // section on the far left. Avoid repeating a terrace every N metres.
-    const cut=smooth(179,415,edge)*(1-smooth(1380,1850,edge))
-    const uplift=west?1-.74*smooth(390,725,s):.33+.67*smooth(75,525,s)
-    const fault=15*smooth(9,16,bed)+26*smooth(39,51,bed)+17*smooth(102,108,bed)
-    const scar=smooth(7,11,bed)*(1-smooth(14,22,bed))+.83*smooth(32,39,bed)*(1-smooth(49,58,bed))
-      +.72*smooth(98,102,bed)*(1-smooth(106,111,bed))
-    const saddle=1-.51*smooth(170,520,-x)*(1-smooth(440,1030,Math.abs(s-930)))
-    heights[k]=h+cut*(uplift*fault*saddle-(1-saddle)*h*.49)
-    let basalt=cut*scar*uplift
-    // Offset, stepped slabs form the western headwall. The main gully
-    // interrupts both ledges, leaving a long fan below a sharp buttress.
-    // Bake the displaced elevations into the light horizon as well.
-    if(x< -225&&s>1050){
-      const w=-x,wall=smooth(253,534,w)*(1-smooth(1100,1450,w))
-      const along=w+.23*(s-1490),across=s-1318-.39*w
-      const slab=strata(along/131,across/186)
-      const rubble=strata((along-.28*across)/33,(across+.31*along)/49)
-      const fold=across+warp*1.43+slab*65+rubble*11
-      const crest=wall*smooth(-200,-24,fold)*(1-smooth(139,373,fold))
-      const cleft=Math.max(0,1-Math.abs(along-851+.25*across+warp)/73)
-      const shelf=fold+31*slab-13*rubble
-      const ledge=clamp((fold+17)/34),bench=clamp((shelf-54)/23)
-      const spur=Math.max(0,1-Math.abs(along-978+warp)/127)
-      const peak=Math.max(0,1-Math.abs(across-81)/192)
-      const fan=wall*smooth(-171,-52,fold)*(1-smooth(-44,40,fold))
-      heights[k]+=crest*(31*ledge+21*bench+peak*(39*slab+38*spur-49*cleft)+10*rubble)
-        +fan*(11+13*cleft+4*rubble)
-      const cliff=smooth(-30,-12,fold)*(1-smooth(6,27,fold))
-        +.66*smooth(44,58,shelf)*(1-smooth(73,85,shelf))
-      basalt+=crest*(.81*cliff+.58*cleft+.29*Math.abs(rubble))+fan*.17
+  for(let j=0;j<size;j++){
+    const s=5*j-1280,rowOff=j*size
+    const ds=Math.max(0,Math.abs(s-640)-584),ds2=ds*ds
+    const sShift=s-640,s009=.009*s,s026=.026*s,s068=.068*s
+    const westUplift=1-.74*smooth(390,725,s),eastUplift=.33+.67*smooth(75,525,s)
+    const saddleS=1-smooth(440,1030,Math.abs(s-930))
+    const headwallS=s>1050,sHead=(s-1490)*.23,sAcross=s-1318
+    for(let i=0;i<size;i++){
+      const k=rowOff+i,x=5*i-1920
+      const edge2=x*x+ds2
+      if(edge2<22801){heights[k]=outer[k]*.02;continue}
+      const edge=Math.sqrt(edge2)
+      const h=outer[k]*.02*(1-.22*smooth(151,630,edge))
+      heights[k]=h
+      if(edge<175)continue
+      const west=x<0
+      const warp=11*Math.sin(s009+.013*x)+5*Math.sin(s026-.019*x)+1.7*Math.sin(s068+.039*x)
+      const bed=h+.048*x+(west?.051:-.024)*sShift+warp
+      // Three distinct bed contacts, a dark mare seam and a collapsed
+      // section on the far left. Avoid repeating a terrace every N metres.
+      const cut=smooth(179,415,edge)*(1-smooth(1380,1850,edge))
+      const uplift=west?westUplift:eastUplift
+      const fault=15*smooth(9,16,bed)+26*smooth(39,51,bed)+17*smooth(102,108,bed)
+      const scar=smooth(7,11,bed)*(1-smooth(14,22,bed))+.83*smooth(32,39,bed)*(1-smooth(49,58,bed))
+        +.72*smooth(98,102,bed)*(1-smooth(106,111,bed))
+      const saddle=1-.51*smooth(170,520,-x)*saddleS
+      heights[k]=h+cut*(uplift*fault*saddle-(1-saddle)*h*.49)
+      let basalt=cut*scar*uplift
+      // Offset, stepped slabs form the western headwall. The main gully
+      // interrupts both ledges, leaving a long fan below a sharp buttress.
+      // Bake the displaced elevations into the light horizon as well.
+      if(headwallS&&x< -225){
+        const w=-x,wall=smooth(253,534,w)*(1-smooth(1100,1450,w))
+        const along=w+sHead,across=sAcross-.39*w
+        const slab=strata(along/131,across/186)
+        const rubble=strata((along-.28*across)/33,(across+.31*along)/49)
+        const fold=across+warp*1.43+slab*65+rubble*11
+        const crest=wall*smooth(-200,-24,fold)*(1-smooth(139,373,fold))
+        const cleft=Math.max(0,1-Math.abs(along-851+.25*across+warp)/73)
+        const shelf=fold+31*slab-13*rubble
+        const ledge=clamp((fold+17)/34),bench=clamp((shelf-54)/23)
+        const spur=Math.max(0,1-Math.abs(along-978+warp)/127)
+        const peak=Math.max(0,1-Math.abs(across-81)/192)
+        const fan=wall*smooth(-171,-52,fold)*(1-smooth(-44,40,fold))
+        heights[k]+=crest*(31*ledge+21*bench+peak*(39*slab+38*spur-49*cleft)+10*rubble)
+          +fan*(11+13*cleft+4*rubble)
+        const cliff=smooth(-30,-12,fold)*(1-smooth(6,27,fold))
+          +.66*smooth(44,58,shelf)*(1-smooth(73,85,shelf))
+        basalt+=crest*(.81*cliff+.58*cleft+.29*Math.abs(rubble))+fan*.17
+      }
+      data[4*k+3]=Math.round(255*Math.min(1,basalt))
     }
-    data[4*k+3]=Math.round(255*Math.min(1,basalt))
   }
   // A collapsed pair of overlapping bowls interrupts the western scarp.
   // Cut these into the 5 m DEM before tracing the sun. The inner wall
@@ -767,11 +821,25 @@ const indices=new Map<string,T.BufferAttribute>()
 function tileIndex(w:number,h:number,n:number) {
   const id=w+'_'+h+'_'+n
   if(indices.has(id))return indices.get(id)!
+  if(n===1){
+    const arr=new Uint16Array((h-1)*(w-1)*6)
+    let p=0
+    for(let r=0;r<h-1;r++){
+      const row=w*r,next=row+w
+      for(let c=0;c<w-1;c++){
+        const a=c+row,b=a+1,d=c+next,e=d+1
+        arr[p++]=a;arr[p++]=b;arr[p++]=d;arr[p++]=d;arr[p++]=b;arr[p++]=e
+      }
+    }
+    const index=new T.BufferAttribute(arr,1)
+    indices.set(id,index)
+    return index
+  }
   const t:number[]=[]
   for(let r=0;r<h-1;r+=n)for(let c=0;c<w-1;c+=n){
     const x=Math.min(w-1,c+n),y=Math.min(h-1,r+n)
     const a=c+w*r,b=x+w*r,d=c+w*y,e=x+w*y
-    if(n===1||c&&r&&x<w-1&&y<h-1) {
+    if(c&&r&&x<w-1&&y<h-1) {
       t.push(a,b,d,d,b,e)
     }else{
       const mid=((c+x)>>1)+w*((r+y)>>1)

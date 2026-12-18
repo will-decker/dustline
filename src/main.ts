@@ -30,12 +30,18 @@ async function main(){
     document.head.append(style)
   }
   const canvas=byId('view') as HTMLCanvasElement
+  const bootEl=byId('boot')
+  let loaded=0
+  const bump=()=>{loaded++;bootEl.style.setProperty('--progress',String(.08+.72*(loaded/15)))}
+  const track=<V>(p:Promise<V>)=>p.then(v=>{bump();return v})
   const [maps,glb,kit,interceptor,deep]=await Promise.all([
-    landscapeData(),model('meridian'),model('outpost'),model('interceptor'),model('deepspace'),RAPIER.init(),
+    landscapeData(bump),track(model('meridian')),track(model('outpost')),track(model('interceptor')),track(model('deepspace')),track(RAPIER.init()),
     document.fonts.load('500 18px "IBM Plex Mono"'),document.fonts.load('700 53px "Barlow Condensed"')
   ])
+  bootEl.style.setProperty('--progress','.85')
   byId('boot-label').textContent='Preparing rover'
   const stage=new Stage(canvas,maps,glb,kit,interceptor,deep)
+  bootEl.style.setProperty('--progress','1')
   const hud=new Hud(byId('hud') as HTMLCanvasElement,touch)
   const radio=new Radio(),menu=new Menu(radio,touch)
   const requested=search.get('mode')
@@ -107,6 +113,7 @@ async function main(){
   }
   const photo=new Photo(stage,()=>paint(0))
   function switchView(){
+    if(!helmet)stage.warmDeferred()
     helmet=!helmet
     const b=button('lens')
     b.setAttribute('aria-pressed',String(helmet))
@@ -127,6 +134,7 @@ async function main(){
   }
   menu.selected=()=>{park();paint(0)}
   function beginRun(launch:boolean,withAudio=true,retry=false,first?:Sample){
+    stage.warmDeferred()
     discard();choose(first?'private':menu.mode)
     reset(retry,first)
     for(const key of heldDrive)keys.add(key)
@@ -561,6 +569,7 @@ async function main(){
   requestAnimationFrame(()=>requestAnimationFrame(()=>{
     byId('boot').classList.add('done')
     setTimeout(()=>{byId('boot').hidden=true},430)
+    if(!manual)setTimeout(()=>{if(menu.screen==='title'||menu.screen==='lobby')stage.warmDeferred()},120)
   }))
   if(audit){
     const describe=(route=0)=>{
